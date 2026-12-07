@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Reproducible pinned-core cross-language benchmark measurement runner.
+
+Captures:
+  - Wall-clock median, min, max, and IQR across multi-sample runs
+  - Optional warm steady-state execution time (for Java and Julia via ZED_BENCH_WARM_ITERS)
+  - Hardware PMU counters via `perf stat` (instructions, cycles, branch-misses, cache-misses)
+  - Peak resident set size (RSS in KiB) via `/usr/bin/time -v`
+  - Stripped executable size in bytes for native compiled binaries
+  - Strict stdout SHA-256 verification against manifest.json on every single run
+
+Usage:
+  python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --out results/smoke.json
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = ROOT / "manifest.json"
+BUILD_DIR = ROOT / "build"
+
+NATIVE_LANGS = {"c", "cpp", "rust", "go"}
+WARM_SUPPORTED_LANGS = {"java", "julia"}
+PMU_EVENTS = ["instructions", "cycles", "branch-misses", "cache-misses"]
+
+
+def load_manifest() -> dict:
+    with MANIFEST_PATH.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def resolve_cmd(template: list[str], bench: str, n_val: int) -> list[str]:
+    repl = {
+        "{root}": str(ROOT),
+        "{build}": str(BUILD_DIR),
+        "{bench}": bench,
+        "{n}": str(n_val),
+    }
+    out = []
+    for tok in template:
+        for k, v in repl.items():
+            tok = tok.replace(k, v)
+        out.append(tok)
+    return out
+
+
+def maybe_pin(cmd: list[str], pin_cores: str | None) -> list[str]:
+    if pin_cores:
+        return ["taskset", "-c", pin_cores] + cmd
+    return cmd
+
+
+def build_target(manifest: dict, bench: str, lang: str) -> None:
+    lang_cfg = manifest["languages"][lang]
+    build_tmpl = lang_cfg.get("build_cmd")
+    if not build_tmpl:
+        return
+    (BUILD_DIR / bench).mkdir(parents=True, exist_ok=True)
+    if lang == "java":
+        (BUILD_DIR / bench / "java").mkdir(parents=True, exist_ok=True)
+    cmd = resolve_cmd(build_tmpl, bench, 0)
+    subprocess.run(cmd, cwd=ROOT, check=True)
+
+
+def stripped_binary_size(bench: str, lang: str) -> int | None:
+    if lang not in NATIVE_LANGS:
+        return None
+    bin_path = BUILD_DIR / bench / lang
+    if not bin_path.exists():
+        return None
+    strip_bin = shutil.which("strip")
+    if not strip_bin:
+        return bin_path.stat().st_size
+    with tempfile.TemporaryDirectory() as tmp:
+        copy_path = Path(tmp) / bin_path.name
+        shutil.copy2(bin_path, copy_path)
+        res = subprocess.run([strip_bin, str(copy_path)], capture_output=True)
+        if res.returncode == 0:
+            return copy_path.stat().st_size
+        return bin_path.stat().st_size
+
+
+def run_wall_sample(
+    cmd: list[str],
+    pin_cores: str | None,
+    env: dict[str, str] | None = None,
+    timeout_s: float | None = None,
+) -> tuple[float, bytes, bytes]:
+    full_cmd = maybe_pin(cmd, pin_cores)
+    t0 = time.perf_counter_ns()
+    proc = subprocess.run(
+        full_cmd,
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        timeout=timeout_s,
+        check=True,
+    )
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+    return elapsed_ms, proc.stdout, proc.stderr
+
+
+def measure_rss_kib(
+    cmd: list[str],
+    pin_cores: str | None,
+    timeout_s: float | None = None,
+) -> int | None:
+    time_bin = shutil.which("/usr/bin/time") or shutil.which("time")
+    if not time_bin or not Path(time_bin).exists():
+        return None
+    full_cmd = maybe_pin([time_bin, "-v"] + cmd, pin_cores)
+    proc = subprocess.run(
+        full_cmd,
+        cwd=ROOT,
+        capture_output=True,
+        timeout=timeout_s,
+        check=True,
+    )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr_text)
+    return int(m.group(1)) if m else None
+
+
+def measure_perf_pmu(
+    cmd: list[str],
+    pin_cores: str | None,
+    timeout_s: float | None = None,
+) -> dict[str, int] | None:
+    perf_bin = shutil.which("perf")
+    if not perf_bin:
+        return None
+    perf_cmd = [perf_bin, "stat", "-x,", "-e", ",".join(PMU_EVENTS), "--"] + cmd
+    full_cmd = maybe_pin(perf_cmd, pin_cores)
+    proc = subprocess.run(
+        full_cmd,
+        cwd=ROOT,
+        capture_output=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        return None
+    counters: dict[str, int] = {}
+    for line in proc.stderr.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(",")
+        if len(parts) < 3:
+            continue
+        raw_val, event_name = parts[0].strip(), parts[2].strip()
+        if not raw_val or raw_val.startswith("<"):
+            continue
+        clean_event = event_name.split(":")[0]
+        try:
+            counters[clean_event] = int(raw_val)
+        except ValueError:
+            continue
+    return counters or None
+
+
+def summarize_samples(samples: list[float]) -> dict[str, float]:
+    ordered = sorted(samples)
+    median = statistics.median(ordered)
+    if len(ordered) >= 4:
+        qs = statistics.quantiles(ordered, n=4)
+        iqr = qs[2] - qs[0]
+    else:
+        iqr = ordered[-1] - ordered[0]
+    return {
+        "median_ms": round(median, 3),
+        "iqr_ms": round(iqr, 3),
+        "min_ms": round(ordered[0], 3),
+        "max_ms": round(ordered[-1], 3),
+        "samples_ms": [round(x, 3) for x in samples],
+    }
+
+
+def collect_toolchain_versions() -> dict[str, str]:
+    probes = {
+        "c": ["gcc", "--version"],
+        "cpp": ["g++", "--version"],
+        "rust": ["rustc", "--version"],
+        "go": ["go", "version"],
+        "java": ["java", "-version"],
+        "julia": ["julia", "--version"],
+        "python": ["python3", "--version"],
+    }
+    versions: dict[str, str] = {}
+    for lang, cmd in probes.items():
+        if not shutil.which(cmd[0]):
+            continue
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        out = (proc.stdout or proc.stderr).strip().splitlines()
+        if out:
+            versions[lang] = out[0].strip()
+    return versions
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Pinned-core cross-language benchmark measurement runner."
+    )
+    parser.add_argument("--mode", choices=["smoke", "bench"], default="smoke")
+    parser.add_argument("--benches", default="", help="Comma-separated benchmark names")
+    parser.add_argument("--langs", default="", help="Comma-separated language names")
+    parser.add_argument("--samples", type=int, default=3, help="Cold wall-clock samples")
+    parser.add_argument(
+        "--warm-iters",
+        type=int,
+        default=2,
+        help="In-process warmup iterations for Java/Julia warm timing (0 disables)",
+    )
+    parser.add_argument("--pin-cores", default="", help="Optional taskset CPU list")
+    parser.add_argument("--no-build", action="store_true", help="Skip compilation step")
+    parser.add_argument("--skip-pmu", action="store_true", help="Skip perf stat PMU capture")
+    parser.add_argument("--timeout", type=float, default=300.0, help="Per-run timeout (s)")
+    parser.add_argument("--out", default="", help="Output JSON path (default results/<mode>.json)")
+    args = parser.parse_args()
+
+    manifest = load_manifest()
+    benches = (
+        [b.strip() for b in args.benches.split(",") if b.strip()]
+        if args.benches
+        else list(manifest["benchmarks"].keys())
+    )
+    langs = (
+        [l.strip() for l in args.langs.split(",") if l.strip()]
+        if args.langs
+        else [k for k, v in manifest["languages"].items() if v.get("status") == "active"]
+    )
+    pin_cores = args.pin_cores.strip() or None
+
+    if not args.no_build:
+        for bench in benches:
+            for lang in langs:
+                build_target(manifest, bench, lang)
+
+    report = {
+        "schema_version": 1,
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "mode": args.mode,
+        "samples": args.samples,
+        "warm_iters": args.warm_iters,
+        "pin_cores": pin_cores,
+        "host": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
+        },
+        "toolchains": collect_toolchain_versions(),
+        "results": {},
+    }
+
+    for bench in benches:
+        bcfg = manifest["benchmarks"][bench]
+        n_val = bcfg["smoke_n"] if args.mode == "smoke" else bcfg["bench_n"]
+        expected_sha = bcfg.get("smoke_sha256" if args.mode == "smoke" else "bench_sha256")
+        bench_res: dict[str, dict] = {}
+        ref_sha = expected_sha
+
+        for lang in langs:
+            lcfg = manifest["languages"][lang]
+            run_tmpl = lcfg.get("run_cmd")
+            if not run_tmpl:
+                continue
+            cmd = resolve_cmd(run_tmpl, bench, n_val)
+            cold_samples: list[float] = []
+            last_sha = ""
+            for _ in range(args.samples):
+                ms, stdout_bytes, _ = run_wall_sample(cmd, pin_cores, timeout_s=args.timeout)
+                sha = hashlib.sha256(stdout_bytes).hexdigest()
+                if ref_sha is None:
+                    ref_sha = sha
+                elif sha != ref_sha:
+                    raise RuntimeError(
+                        f"Stdout SHA-256 mismatch for {bench}/{lang} N={n_val}: "
+                        f"got {sha}, expected {ref_sha}"
+                    )
+                last_sha = sha
+                cold_samples.append(ms)
+
+            warm_summary = None
+            if args.warm_iters > 0 and lang in WARM_SUPPORTED_LANGS:
+                warm_env = os.environ.copy()
+                warm_env["ZED_BENCH_WARM_ITERS"] = str(args.warm_iters)
+                warm_samples: list[float] = []
+                for _ in range(args.samples):
+                    _, stdout_bytes, stderr_bytes = run_wall_sample(
+                        cmd, pin_cores, env=warm_env, timeout_s=args.timeout
+                    )
+                    sha = hashlib.sha256(stdout_bytes).hexdigest()
+                    if sha != ref_sha:
+                        raise RuntimeError(
+                            f"Warm stdout SHA-256 mismatch for {bench}/{lang}: "
+                            f"{sha} != {ref_sha}"
+                        )
+                    m = re.search(r"WARM_NS=(\d+)", stderr_bytes.decode("utf-8", errors="replace"))
+                    if m:
+                        warm_samples.append(int(m.group(1)) / 1e6)
+                if warm_samples:
+                    warm_summary = summarize_samples(warm_samples)
+
+            rss_kib = measure_rss_kib(cmd, pin_cores, timeout_s=args.timeout)
+            pmu = None if args.skip_pmu else measure_perf_pmu(cmd, pin_cores, timeout_s=args.timeout)
+            bin_bytes = stripped_binary_size(bench, lang)
+
+            entry = {
+                "n": n_val,
+                "stdout_sha256": last_sha,
+                "cold": summarize_samples(cold_samples),
+                "warm": warm_summary,
+                "peak_rss_kib": rss_kib,
+                "stripped_binary_bytes": bin_bytes,
+                "pmu": pmu,
+            }
+            bench_res[lang] = entry
+            warm_str = f" warm={warm_summary['median_ms']:.2f}ms" if warm_summary else ""
+            pmu_str = f" insn={pmu['instructions']}" if pmu and "instructions" in pmu else ""
+            bin_str = f" bin={bin_bytes}B" if bin_bytes is not None else ""
+            print(
+                f"  [{bench:16s} {lang:6s}] N={n_val:<7d} "
+                f"cold={entry['cold']['median_ms']:8.2f}ms (iqr={entry['cold']['iqr_ms']:.2f}ms)"
+                f"{warm_str} rss={rss_kib}KiB{bin_str}{pmu_str}"
+            )
+
+        report["results"][bench] = {
+            "domain": bcfg["domain"],
+            "n": n_val,
+            "verified_sha256": ref_sha,
+            "languages": bench_res,
+        }
+
+    out_path = Path(args.out) if args.out else (ROOT / "results" / f"{args.mode}.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    print(f"RUN_BENCH_OK out={out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

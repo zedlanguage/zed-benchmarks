@@ -1,0 +1,213 @@
+{
+  "schema_version": 1,
+  "suite": "zed-benchmarks",
+  "description": "Standalone cross-language benchmark suite with idiomatic, single-threaded reference implementations across C, C++, Rust, Go, Java, Julia, and Python, plus a reserved slot for Zed.",
+  "languages": {
+    "c": {
+      "status": "active",
+      "source_rel": "c/main.c",
+      "build_cmd": [
+        "gcc",
+        "-O3",
+        "-march=native",
+        "-flto",
+        "-ffp-contract=off",
+        "-std=c11",
+        "{root}/benchmarks/{bench}/c/main.c",
+        "-o",
+        "{build}/{bench}/c",
+        "-lm"
+      ],
+      "run_cmd": [
+        "{build}/{bench}/c",
+        "{n}"
+      ]
+    },
+    "cpp": {
+      "status": "active",
+      "source_rel": "cpp/main.cpp",
+      "build_cmd": [
+        "g++",
+        "-O3",
+        "-march=native",
+        "-flto",
+        "-ffp-contract=off",
+        "-std=c++20",
+        "{root}/benchmarks/{bench}/cpp/main.cpp",
+        "-o",
+        "{build}/{bench}/cpp"
+      ],
+      "run_cmd": [
+        "{build}/{bench}/cpp",
+        "{n}"
+      ]
+    },
+    "rust": {
+      "status": "active",
+      "source_rel": "rust/main.rs",
+      "build_cmd": [
+        "rustc",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "target-cpu=native",
+        "-C",
+        "lto",
+        "-C",
+        "codegen-units=1",
+        "{root}/benchmarks/{bench}/rust/main.rs",
+        "-o",
+        "{build}/{bench}/rust"
+      ],
+      "run_cmd": [
+        "{build}/{bench}/rust",
+        "{n}"
+      ]
+    },
+    "go": {
+      "status": "active",
+      "source_rel": "go/main.go",
+      "build_cmd": [
+        "go",
+        "build",
+        "-o",
+        "{build}/{bench}/go",
+        "{root}/benchmarks/{bench}/go/main.go"
+      ],
+      "run_cmd": [
+        "{build}/{bench}/go",
+        "{n}"
+      ]
+    },
+    "java": {
+      "status": "active",
+      "source_rel": "java/Main.java",
+      "build_cmd": [
+        "javac",
+        "-d",
+        "{build}/{bench}/java",
+        "{root}/benchmarks/{bench}/java/Main.java"
+      ],
+      "run_cmd": [
+        "java",
+        "-cp",
+        "{build}/{bench}/java",
+        "Main",
+        "{n}"
+      ],
+      "warm_env": "ZED_BENCH_WARM_ITERS"
+    },
+    "julia": {
+      "status": "active",
+      "source_rel": "julia/main.jl",
+      "build_cmd": null,
+      "run_cmd": [
+        "julia",
+        "-O3",
+        "--startup-file=no",
+        "{root}/benchmarks/{bench}/julia/main.jl",
+        "{n}"
+      ],
+      "warm_env": "ZED_BENCH_WARM_ITERS"
+    },
+    "python": {
+      "status": "active",
+      "source_rel": "python/main.py",
+      "build_cmd": null,
+      "run_cmd": [
+        "python3",
+        "{root}/benchmarks/{bench}/python/main.py",
+        "{n}"
+      ]
+    },
+    "zed": {
+      "status": "pending",
+      "source_rel": "zed/main.zed",
+      "build_cmd": null,
+      "run_cmd": null,
+      "notes": "Reserved for Zed standalone AOT benchmark ports."
+    }
+  },
+  "benchmarks": {
+    "nbody": {
+      "domain": "numeric-fp64",
+      "description": "CLBG IEEE-754 double-precision 5-body solar system orbital simulation",
+      "smoke_n": 50000,
+      "bench_n": 5000000,
+      "smoke_stdout": "-0.169075164\n-0.169078071\n",
+      "smoke_sha256": "bdcf7a5967f944dc85b65e0e03ed5fd5daf6b699793224d6b03c7b2c75ea8790",
+      "bench_stdout": "-0.169075164\n-0.169083134\n",
+      "bench_sha256": "a209785651d3f855b56ffcac6bce1eda49dff67124f34418aedd4ddb91c384c8"
+    },
+    "spectral_norm": {
+      "domain": "linear-algebra-cache",
+      "description": "CLBG eigenvalue spectral-norm matrix-vector multiplication",
+      "smoke_n": 200,
+      "bench_n": 2000,
+      "smoke_stdout": "1.274223601\n",
+      "smoke_sha256": "b67dbde5e38808b9dcf685ffe85e59fb04a83d4a320e35634bbe4e45a036c1f4",
+      "bench_stdout": "1.274224152\n",
+      "bench_sha256": "a1c719a1eb113f34314469d275635aa2dbdc6aa02020cd8a6aa4503813e8528f"
+    },
+    "binary_trees": {
+      "domain": "memory-allocation-trees",
+      "description": "CLBG binary tree allocation, depth-first traversal, and deallocation",
+      "smoke_n": 12,
+      "bench_n": 18,
+      "smoke_stdout": "stretch tree of depth 13\t check: 16383\n4096\t trees of depth 4\t check: 126976\n1024\t trees of depth 6\t check: 130048\n256\t trees of depth 8\t check: 130816\n64\t trees of depth 10\t check: 131008\n16\t trees of depth 12\t check: 131056\nlong lived tree of depth 12\t check: 8191\n",
+      "smoke_sha256": "ce89644f86ddae760ef63b4e854cfc0308cd88ce0d501e6ddf91cd1311852497",
+      "bench_stdout": "stretch tree of depth 19\t check: 1048575\n262144\t trees of depth 4\t check: 8126464\n65536\t trees of depth 6\t check: 8323072\n16384\t trees of depth 8\t check: 8372224\n4096\t trees of depth 10\t check: 8384512\n1024\t trees of depth 12\t check: 8387584\n256\t trees of depth 14\t check: 8388352\n64\t trees of depth 16\t check: 8388544\n16\t trees of depth 18\t check: 8388592\nlong lived tree of depth 18\t check: 524287\n",
+      "bench_sha256": "a30935fe7dfa41e5b51d1774c123b9a242a0dea7c96291c41f8539d5c3d03b75"
+    },
+    "mandelbrot": {
+      "domain": "branching-simd-bitpack",
+      "description": "CLBG Mandelbrot set computation with bit-packed PBM FNV-1a checksum",
+      "smoke_n": 400,
+      "bench_n": 4000,
+      "smoke_stdout": "P4 400 400 bytes=20000 inside=63528 fnv64=9c122aacec6066b2\n",
+      "smoke_sha256": "62a809484694e48593f1dd93a5246e785f5ac4da98d0969db061b2f98d17b3a3",
+      "bench_stdout": "P4 4000 4000 bytes=2000000 inside=6351041 fnv64=2f3c6ddee3d2eba3\n",
+      "bench_sha256": "5038cb36cec9240c2454532489da01eb626a2979d02faf4e53eaf841a2ac5ee0"
+    },
+    "fannkuch_redux": {
+      "domain": "combinatorics-branching",
+      "description": "CLBG indexed permutation prefix-reversal combinatorics",
+      "smoke_n": 9,
+      "bench_n": 11,
+      "smoke_stdout": "8629\nPfannkuchen(9) = 30\n",
+      "smoke_sha256": "8240a83dc671a1906b1f4ce51a46866362bec862c62128f4429ec1f3e7bf1bb8",
+      "bench_stdout": "556355\nPfannkuchen(11) = 51\n",
+      "bench_sha256": "496853c07b61c35473bd742f66bbcf51dc054288614ab62f1529fc07703ebdb5"
+    },
+    "word_freq_hash": {
+      "domain": "hashing-text-sort",
+      "description": "Deterministic Zipf corpus ASCII lowercasing, tokenization, hash counting, and top-K sort",
+      "smoke_n": 50000,
+      "bench_n": 500000,
+      "smoke_stdout": "words=50000 unique=3547\n1:fugmdbfvi=850\n2:yctkvo=844\n3:wjecmbfjv=834\n4:vwcm=825\n5:nkfqhbbtf=821\n6:jyjeyqji=815\n7:meac=814\n8:qywoo=812\n9:gtsozo=810\n10:izxcj=807\n",
+      "smoke_sha256": "5e92138254e4edb1ef018209b0055cf30139f75d3d319c08dfe6ace34c7eac08",
+      "bench_stdout": "words=500000 unique=4096\n1:wjecmbfjv=8209\n2:tenenym=8208\n3:jyjeyqji=8206\n4:vwcm=8193\n5:izxcj=8191\n6:fugmdbfvi=8179\n7:qywoo=8150\n8:gtsozo=8147\n9:nkfqhbbtf=8139\n10:enbq=8137\n",
+      "bench_sha256": "7d0551b0a0862e749f47429a292403d0c1c7be2d0b0730cce8367113a4c2cbe4"
+    },
+    "json_escape_scan": {
+      "domain": "parsing-switch-lut",
+      "description": "Deterministic JSON record scanning, byte-class switch/LUT dispatch, escape sizing, and signed integer parsing",
+      "smoke_n": 50000,
+      "bench_n": 1000000,
+      "smoke_stdout": "records=50000 esc_needed=107670 esc_seqs=58856 tokens=350000 out_bytes=1571160 val_sum=2531570835 chk=3e3718858cc4a7\n",
+      "smoke_sha256": "5adc28e5a6ff73fd94cc5d3b40e9e70593fe8f9acf1fb1370cfa600d863c4bc1",
+      "bench_stdout": "records=1000000 esc_needed=2153808 esc_seqs=1176793 tokens=7000000 out_bytes=31430506 val_sum=50644985723 chk=cced466873f748\n",
+      "bench_sha256": "acb35f3cd1cd6e32546909f2af5056390deedc619b47e7f62e16aad847436f6b"
+    },
+    "graph_dijkstra": {
+      "domain": "graphs-priority-queue",
+      "description": "Deterministic sparse weighted directed graph shortest paths with CSR adjacency lists and binary min-heap",
+      "smoke_n": 5000,
+      "bench_n": 100000,
+      "smoke_stdout": "vertices=5000 edges=20000 reachable=5000 max_dist=4220 sum_dist=10526379 chk=db61becafcf545\n",
+      "smoke_sha256": "9c54358135dd863daba748ae98fd9bec5b74f31a3756599fd6059da89d9ffb4c",
+      "bench_stdout": "vertices=100000 edges=400000 reachable=100000 max_dist=5277 sum_dist=278360922 chk=2ae3ae7ad95ee2\n",
+      "bench_sha256": "1422c30aaa34ec6f65658e56e812164f9445a1ec4b665118c2b725b9d26466a4"
+    }
+  }
+}

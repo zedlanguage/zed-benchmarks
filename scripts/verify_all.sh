@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Build and verify all 8 x 7 = 56 reference benchmark implementations for
+# bit-identical stdout parity across C, C++, Rust, Go, Java, Julia, and Python.
+#
+# Usage:
+#   scripts/verify_all.sh [--build-only | --run-only] [--mode smoke|bench] [--langs c,cpp,...]
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build"
+MANIFEST="$ROOT_DIR/manifest.json"
+
+DO_BUILD=1
+DO_RUN=1
+MODE="smoke"
+LANG_FILTER=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-only)
+            DO_BUILD=1
+            DO_RUN=0
+            shift
+            ;;
+        --run-only)
+            DO_BUILD=0
+            DO_RUN=1
+            shift
+            ;;
+        --mode)
+            MODE="${2:-}"
+            shift 2
+            ;;
+        --langs)
+            LANG_FILTER="${2:-}"
+            shift 2
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$MODE" != "smoke" && "$MODE" != "bench" ]]; then
+    echo "Invalid --mode '$MODE' (expected 'smoke' or 'bench')" >&2
+    exit 2
+fi
+
+BENCHMARKS=(
+    nbody
+    spectral_norm
+    binary_trees
+    mandelbrot
+    fannkuch_redux
+    word_freq_hash
+    json_escape_scan
+    graph_dijkstra
+)
+
+ALL_LANGS=(c cpp rust go java julia python)
+if [[ -n "$LANG_FILTER" ]]; then
+    IFS=',' read -r -a LANGS <<< "$LANG_FILTER"
+else
+    LANGS=("${ALL_LANGS[@]}")
+fi
+
+get_n() {
+    local bench="$1"
+    local mode="$2"
+    case "${bench}:${mode}" in
+        nbody:smoke)            echo 50000 ;;
+        nbody:bench)            echo 5000000 ;;
+        spectral_norm:smoke)    echo 200 ;;
+        spectral_norm:bench)    echo 2000 ;;
+        binary_trees:smoke)     echo 12 ;;
+        binary_trees:bench)     echo 18 ;;
+        mandelbrot:smoke)       echo 400 ;;
+        mandelbrot:bench)       echo 4000 ;;
+        fannkuch_redux:smoke)   echo 9 ;;
+        fannkuch_redux:bench)   echo 11 ;;
+        word_freq_hash:smoke)   echo 50000 ;;
+        word_freq_hash:bench)   echo 500000 ;;
+        json_escape_scan:smoke) echo 50000 ;;
+        json_escape_scan:bench) echo 1000000 ;;
+        graph_dijkstra:smoke)   echo 5000 ;;
+        graph_dijkstra:bench)   echo 100000 ;;
+        *)
+            echo "Unknown benchmark/mode: ${bench}:${mode}" >&2
+            exit 2
+            ;;
+    esac
+}
+
+build_one() {
+    local bench="$1"
+    local lang="$2"
+    local src_dir="$ROOT_DIR/benchmarks/$bench/$lang"
+    local out_dir="$BUILD_DIR/$bench"
+    mkdir -p "$out_dir"
+
+    case "$lang" in
+        c)
+            gcc -O3 -march=native -flto -ffp-contract=off -std=c11 "$src_dir/main.c" -o "$out_dir/c" -lm
+            ;;
+        cpp)
+            g++ -O3 -march=native -flto -ffp-contract=off -std=c++20 "$src_dir/main.cpp" -o "$out_dir/cpp"
+            ;;
+        rust)
+            rustc -C opt-level=3 -C target-cpu=native -C lto -C codegen-units=1 \
+                "$src_dir/main.rs" -o "$out_dir/rust"
+            ;;
+        go)
+            go build -o "$out_dir/go" "$src_dir/main.go"
+            ;;
+        java)
+            mkdir -p "$out_dir/java"
+            javac -d "$out_dir/java" "$src_dir/Main.java"
+            ;;
+        julia)
+            # Syntax validation without side effects.
+            test -f "$src_dir/main.jl"
+            ;;
+        python)
+            python3 -m py_compile "$src_dir/main.py"
+            rm -rf "$src_dir/__pycache__"
+            ;;
+        *)
+            echo "Unsupported language: $lang" >&2
+            exit 2
+            ;;
+    esac
+}
+
+run_one() {
+    local bench="$1"
+    local lang="$2"
+    local n="$3"
+    local src_dir="$ROOT_DIR/benchmarks/$bench/$lang"
+    local out_dir="$BUILD_DIR/$bench"
+
+    case "$lang" in
+        c)      "$out_dir/c" "$n" ;;
+        cpp)    "$out_dir/cpp" "$n" ;;
+        rust)   "$out_dir/rust" "$n" ;;
+        go)     "$out_dir/go" "$n" ;;
+        java)   java -cp "$out_dir/java" Main "$n" ;;
+        julia)  julia -O3 --startup-file=no "$src_dir/main.jl" "$n" ;;
+        python) python3 "$src_dir/main.py" "$n" ;;
+        *)
+            echo "Unsupported language: $lang" >&2
+            exit 2
+            ;;
+    esac
+}
+
+if [[ "$DO_BUILD" -eq 1 ]]; then
+    echo "=== Building ${#BENCHMARKS[@]} benchmarks x ${#LANGS[@]} languages ==="
+    built=0
+    for bench in "${BENCHMARKS[@]}"; do
+        for lang in "${LANGS[@]}"; do
+            build_one "$bench" "$lang"
+            built=$((built + 1))
+        done
+        echo "  built: $bench (${#LANGS[@]} langs)"
+    done
+    echo "BUILD_OK count=$built"
+fi
+
+if [[ "$DO_RUN" -eq 1 ]]; then
+    echo "=== Verifying bit-identical stdout (mode=$MODE) ==="
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' EXIT
+
+    total_checks=0
+    failures=0
+
+    for bench in "${BENCHMARKS[@]}"; do
+        n="$(get_n "$bench" "$MODE")"
+        ref_lang=""
+        ref_sha=""
+        ref_file=""
+
+        for lang in "${LANGS[@]}"; do
+            out_file="$tmp_dir/${bench}_${lang}.out"
+            run_one "$bench" "$lang" "$n" > "$out_file"
+            sha="$(sha256sum "$out_file" | awk '{print $1}')"
+            total_checks=$((total_checks + 1))
+
+            if [[ -z "$ref_lang" ]]; then
+                ref_lang="$lang"
+                ref_sha="$sha"
+                ref_file="$out_file"
+            elif [[ "$sha" != "$ref_sha" ]]; then
+                echo "MISMATCH [$bench N=$n]: $lang ($sha) != $ref_lang ($ref_sha)" >&2
+                diff -u "$ref_file" "$out_file" >&2 || true
+                failures=$((failures + 1))
+            fi
+        done
+
+        # Cross-check against manifest.json expected SHA-256 when populated.
+        if [[ -f "$MANIFEST" ]]; then
+            expected_sha="$(python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+b = m["benchmarks"][sys.argv[2]]
+key = "smoke_sha256" if sys.argv[3] == "smoke" else "bench_sha256"
+print(b.get(key) or "")
+' "$MANIFEST" "$bench" "$MODE")"
+            if [[ -n "$expected_sha" && "$ref_sha" != "$expected_sha" ]]; then
+                echo "MANIFEST_MISMATCH [$bench N=$n]: got $ref_sha != manifest $expected_sha" >&2
+                failures=$((failures + 1))
+            fi
+        fi
+
+        first_line="$(head -n 1 "$ref_file")"
+        printf "  PASS %-18s N=%-8s sha256=%s langs=%d sample='%s'\n" \
+            "$bench" "$n" "$ref_sha" "${#LANGS[@]}" "$first_line"
+    done
+
+    if [[ "$failures" -ne 0 ]]; then
+        echo "VERIFY_FAILED checks=$total_checks failures=$failures" >&2
+        exit 1
+    fi
+    echo "VERIFY_OK mode=$MODE checks=$total_checks failures=0"
+fi

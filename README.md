@@ -1,0 +1,70 @@
+# zed-benchmarks
+
+Standalone cross-language benchmark suite comparing single-threaded performance, memory footprint, executable size, and hardware performance counters across **C, C++, Rust, Go, Java, Julia, Python**, and upcoming **Zed** standalone AOT ports.
+
+## Benchmark Selection (8 Workloads Across 6+ Domains)
+
+| Benchmark | Domain | `smoke_n` | `bench_n` | Primary Workload Characteristics |
+| --- | --- | ---: | ---: | --- |
+| `nbody` | Numeric (IEEE-754 `f64`) | `50,000` | `5,000,000` | Tight floating-point loops, `sqrt`, register pressure |
+| `spectral_norm` | Linear algebra & cache | `200` | `2,000` | Dense matrix-vector loops, auto-vectorization, cache locality |
+| `binary_trees` | Memory allocation & trees | `12` | `18` | Heap allocation, recursive traversal, RC/GC/manual deallocation |
+| `mandelbrot` | Branching, SIMD & bit-packing | `400` | `4,000` | Escape-time branching, `f64` arithmetic, MSB bit-packing + FNV-1a |
+| `fannkuch_redux` | Combinatorics & branching | `9` | `11` | Small-array permutation generation, prefix reversals, branch prediction |
+| `word_freq_hash` | Text & hash tables | `50,000` | `500,000` | Deterministic Zipf ASCII corpus, lowercasing, hash counting, top-K sort |
+| `json_escape_scan` | Parsing & switch/LUT dispatch | `50,000` | `1,000,000` | JSON state machine, 256-byte escape classification, integer field parsing |
+| `graph_dijkstra` | Graphs & priority queues | `5,000` | `100,000` | Sparse CSR directed graphs (`E = 4V`), binary min-heap Dijkstra |
+
+## Fairness & Reproducibility Rules
+
+1. **Idiomatic, optimal single-threaded code in every language.** No reference language is artificially slowed down or restricted from standard release optimizations:
+   - **C:** `gcc -O3 -march=native -flto -ffp-contract=off -std=c11 ... -lm`
+   - **C++:** `g++ -O3 -march=native -flto -ffp-contract=off -std=c++20 ...` (strict IEEE-754 rounding matching ISO C11, Rust, Go, Java, Julia, and Python while preserving full `-O3 -march=native -flto` vectorization)
+   - **Rust:** `rustc -C opt-level=3 -C target-cpu=native -C lto -C codegen-units=1 ...` (safe Rust with `#![forbid(unsafe_code)]`)
+   - **Go:** `go build ...`
+   - **Java:** `javac` + `java` (both cold process and warm steady-state JIT timing via `ZED_BENCH_WARM_ITERS`)
+   - **Julia:** `julia -O3 --startup-file=no ...` (both cold process and warm steady-state JIT timing via `ZED_BENCH_WARM_ITERS`)
+   - **Python:** `python3 ...` (standard library only)
+2. **100% offline, zero external dependencies.** Every implementation builds and runs using only its language's standard library.
+3. **Bit-identical canonical stdout across all 7 languages.** Every benchmark accepts a single integer CLI parameter `N` (defaulting to `bench_n`) and produces deterministic stdout verified by SHA-256 across all 7 implementations on both `smoke_n` and `bench_n`.
+4. **Honest measurement.** `scripts/run_bench.py` supports CPU core pinning (`--pin-cores`), multi-sample median and IQR wall-clock reporting, cold vs. warm timing for JIT runtimes (Java, Julia), peak RSS via `/usr/bin/time -v`, stripped native executable size, and hardware PMU counters (`instructions`, `cycles`, `branch-misses`, `cache-misses`) via `perf stat`.
+
+## Directory Layout
+
+```text
+manifest.json                         Suite specification, flags, expected outputs & SHA-256 digests
+benchmarks/<name>/{c,cpp,rust,go,java,julia,python}/
+scripts/verify_all.sh                 Build and verify 56/56 bit-identical stdout parity
+scripts/run_bench.py                  Pinned-core timing, RSS, binary size & perf PMU runner
+```
+
+## Quick Start
+
+Verify all 56 implementations build cleanly and produce bit-identical output on `smoke_n`:
+
+```bash
+bash scripts/verify_all.sh --mode smoke
+```
+
+Run separated build and pinned-core verification phases:
+
+```bash
+bash scripts/verify_all.sh --build-only
+taskset -c 12-15,28-31 bash scripts/verify_all.sh --run-only --mode smoke
+```
+
+Capture reproducible timing, RSS, binary size, and hardware PMU metrics into JSON:
+
+```bash
+python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --pin-cores 12-15,28-31 --out results/smoke.json
+```
+
+Run full-scale benchmarks (excluding slower interpreted runs if desired via `--langs`):
+
+```bash
+python3 scripts/run_bench.py --mode bench --samples 5 --no-build --pin-cores 12-15,28-31 --out results/bench.json
+```
+
+## License & Attribution
+
+Licensed under the MIT License (see `LICENSE`). The five classic algorithmic kernels (`nbody`, `spectral_norm`, `binary_trees`, `mandelbrot`, and `fannkuch_redux`) follow the standard problem definitions from The Computer Language Benchmarks Game, implemented freshly in each language for consistent CLI handling and deterministic checksum output.
