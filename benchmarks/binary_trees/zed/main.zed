@@ -1,0 +1,166 @@
+// binary_trees - CLBG binary tree allocation, DFS traversal, and deallocation (Zed).
+//
+// Algorithm:
+//   Given target maximum depth `n` (clamped below to `min_depth + 2 = 6`), performs four
+//   benchmark phases matching the C/C++/Rust reference implementations bit-for-bit:
+//     1. Stretch phase: allocates, checksums, and releases one tree of depth `max_depth + 1`.
+//     2. Long-lived phase: allocates one tree of depth `max_depth` held live across Phase 3.
+//     3. Sweep phase: for each even depth `d` in `4, 6, ..., max_depth`, allocates, checksums,
+//        and releases `2^(max_depth - d + 4)` independent trees of depth `d`.
+//     4. Final verification: checksums and releases the long-lived tree.
+//
+// Memory management:
+//   Zed compiles algebraic trees with Perceus reference counting, so every short-lived tree
+//   is deterministically freed as soon as `check_tree` finishes consuming its last reference
+//   (`live_objects() == 0` at process exit, with zero garbage collector pause).
+
+// Recursive algebraic binary tree: either an empty leaf or an interior node owning two subtrees.
+// Every tree of depth `d` contains exactly `2^(d + 1) - 1` nodes (`1` for a leaf at `d = 0`).
+type Tree = #leaf | #node(Tree, Tree);
+
+// Allocates a complete binary tree of height `depth`.
+// Termination: `depth` strictly decreases by `1` on each recursive call down to `0`.
+make_tree(depth: int[0..]) -> Tree =
+    if depth == 0 then #leaf else #node(make_tree(depth - 1), make_tree(depth - 1));
+
+// Depth-first traversal returning the exact node count (`>= 1`) of `t`.
+// Structural recursion over `Tree` is total (exhaustive 2-arm match with no wildcard).
+check_tree(t: Tree) -> int[1..] = match t {
+    #leaf -> 1,
+    #node(left, right) -> 1 + check_tree(left) + check_tree(right),
+};
+
+// Maps a single base-10 digit `0..=9` to its ASCII character (`"0"`..`"9"`).
+// Uses built-in `from_codepoint(48 + d)` matching `zed/prelude/text.zed` (`48..=57` is
+// statically proved inside valid Unicode scalar values, requiring zero array allocation).
+dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+
+// Formats a non-negative integer in canonical base-10 decimal notation without leading zeros.
+// Repeatedly extracts the least-significant digit `rem mod 10` (`int[0..=9]`) and prepends it.
+int_to_dec(n: int[0..]) -> Utf8String {
+    if n == 0 {
+        "0"
+    } else {
+        loop _k {
+            initial rem: int[0..] = n;
+            initial .out = "";
+            while rem > 0;
+            // `rem mod 10` is statically narrowed to `0..=9`, making `dec_digit` total.
+            d: int[0..=9] = rem mod 10;
+            out' = dec_digit(d) ++ out;
+            rem' = rem div 10;
+        }.out
+    }
+}
+
+// Parses a non-negative CLI depth argument from `s`, falling back to `default_val` if empty
+// or malformed. Accepts `"0"` (clamped to `min_depth + 2` inside `run_bench`, matching C).
+// Implemented as a leaf `loop` (no recursion) so `n` carries zero stack-guard taint.
+parse_depth_arg(s: Utf8String, default_val: int[0..]) -> int[0..] {
+    len = s.byte_len;
+    if len <= 0 {
+        default_val
+    } else {
+        parsed = loop i {
+            initial .acc: int[0..] = 0;
+            initial .ok = true;
+            while i < len;
+            // Read byte `i`; `#outOfBounds` is unreachable because `i < len == s.byte_len`.
+            b = s.byte_at(i) else #outOfBounds -> 0;
+            if b >= 48 {
+                if b <= 57 {
+                    // `b` is refined to `48..=57`, so `b - 48` is statically proved `0..=9`.
+                    acc' = acc * 10 + (b - 48);
+                } else {
+                    ok' = false;
+                };
+            } else {
+                ok' = false;
+            };
+        };
+        if parsed.ok then parsed.acc else default_val
+    }
+}
+
+// Computes exact integer power `2^exp` (`int[1..]`) for per-depth batch iteration counts.
+// Runs in `O(exp)` iterations with `acc >= 1` maintained across every loop step.
+pow2(exp: int[0..]) -> int[1..] = loop step {
+    initial .acc: int[1..] = 1;
+    while step < exp;
+    acc' = acc * 2;
+}.acc;
+
+// Tail-recursive batch driver: allocates, checksums, and releases `iterations` trees of height
+// `depth`, accumulating the exact sum of node counts in unboxed integer registers.
+check_depth_loop(
+    i: int[0..],
+    iterations: int[1..],
+    depth: int[0..],
+    total: int[0..],
+) -> int[0..] = if i >= iterations then total else check_depth_loop(
+    i + 1,
+    iterations,
+    depth,
+    total + check_tree(make_tree(depth)),
+);
+
+// Runs one complete depth batch (`iterations` short-lived trees of height `depth`).
+check_depth_batch(depth: int[0..], iterations: int[1..]) -> int[0..] =
+    check_depth_loop(0, iterations, depth, 0);
+
+// Runs all four CLBG binary_trees phases for requested depth `n` and formats the report.
+run_bench(n: int[0..]) -> Utf8String {
+    // CLBG fixes `min_depth = 4` and clamps `max_depth >= min_depth + 2 = 6`.
+    min_depth: int[0..] = 4;
+    max_depth: int[0..] = if min_depth + 2 > n then min_depth + 2 else n;
+    stretch_depth: int[0..] = max_depth + 1;
+
+    // Phase 1: Allocate, checksum, and immediately release the depth `max_depth + 1` stretch tree.
+    stretch_check = check_tree(make_tree(stretch_depth));
+    head = "stretch tree of depth "
+        ++ int_to_dec(stretch_depth)
+        ++ "\t check: "
+        ++ int_to_dec(stretch_check)
+        ++ "\n";
+
+    // Phase 2: Retain a long-lived tree of depth `max_depth` across the entire sweep phase.
+    long_lived = make_tree(max_depth);
+
+    // Phase 3: Sweep even depths `4, 6, ..., max_depth` with `2^(max_depth - depth + 4)` trees each.
+    body = loop _k {
+        initial depth: int[0..] = min_depth;
+        initial .out = head;
+        while depth <= max_depth;
+        // Loop condition guarantees `depth <= max_depth`, so `diff >= 0` holds at every step.
+        diff = max_depth - depth;
+        shift: int[0..] = if diff >= 0 then diff + min_depth else 0;
+        iterations = pow2(shift);
+        chk = check_depth_batch(depth, iterations);
+        line = int_to_dec(iterations)
+            ++ "\t trees of depth "
+            ++ int_to_dec(depth)
+            ++ "\t check: "
+            ++ int_to_dec(chk)
+            ++ "\n";
+        out' = out ++ line;
+        depth' = depth + 2;
+    }.out;
+
+    // Phase 4: Checksum the long-lived tree after all short-lived depth batches are freed.
+    long_check = check_tree(long_lived);
+    body
+        ++ "long lived tree of depth "
+        ++ int_to_dec(max_depth)
+        ++ "\t check: "
+        ++ int_to_dec(long_check)
+        ++ "\n"
+}
+
+// CLI entry point: reads depth `N` from `m.args[1]` (defaulting to smoke `N = 12`)
+// and writes the raw UTF-8 checksum report directly to `m.stdout`.
+main(m: MainArgs) {
+    raw_n = m.args[1] else #outOfBounds -> "12";
+    n = parse_depth_arg(raw_n, 12);
+    out = run_bench(n);
+    m.stdout <- out;
+}

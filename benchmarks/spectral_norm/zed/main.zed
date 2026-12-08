@@ -1,0 +1,265 @@
+// spectral_norm - CLBG eigenvalue spectral-norm benchmark (Zed).
+//
+// Algorithm:
+//   Runs 10 steps of coupled power iteration (`v = A^T A u; u = A^T A v`) on the infinite-
+//   dimensional Hilbert-like matrix `A[i, j] = 1.0 / (((i + j) * (i + j + 1)) / 2 + i + 1)`
+//   truncated to `n x n`, then estimates its largest singular value via the Rayleigh quotient
+//   `sqrt((u . v) / (v . v))` formatted to 9 decimal places (`%.9f`, round-half-to-even).
+//   Matches the single-threaded C/C++/Rust reference implementations bit-for-bit.
+//
+// Performance & numerical accuracy notes:
+//   - Both `row_a_times_u` and `row_at_times_u` advance the integer denominator `d` in `f64`
+//     via its exact first-order recurrence (`d += step; step += 1.0`), which is bit-exact for
+//     every `n <= 2^26` and removes all integer-to-float conversion from the `O(n^2)` inner loop.
+//   - The `O(n^2)` inner dot product (`row_dot_loop`) is self-tail-recursive so `j`, `d`, `step`,
+//     and `sum` stay unboxed in CPU registers with zero per-row heap allocation.
+//   - `sqrt_f64` performs range reduction + 6 unrolled Newton steps + Dekker error-free ULP
+//     refinement to produce bit-exact IEEE-754 nearest-even square roots.
+
+// Tail-recursive power-of-four range reduction into `[0.25, 4.0)` followed by 6 unrolled
+// Newton-Raphson steps and a Dekker error-free residual check for exact IEEE-754 rounding.
+// Self-tail-recursive so zero heap records are allocated (unlike record-returning loops).
+sqrt_scale(m: f64, s: f64) -> f64 {
+    if m >= 16777216.0 {
+        // Coarse downward shift by `2^-24` (`s` scales by `2^12 = 4096.0`).
+        sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
+    } else if m < 0.000000059604644775390625 {
+        // Coarse upward shift by `2^24` (`s` scales by `2^-12 = 1/4096`).
+        sqrt_scale(m * 16777216.0, s * 0.000244140625)
+    } else if m >= 4.0 {
+        // Fine downward shift by `2^-2` (`s` scales by `2`).
+        sqrt_scale(m * 0.25, s * 2.0)
+    } else if m < 0.25 {
+        // Fine upward shift by `2^2` (`s` scales by `0.5`).
+        sqrt_scale(m * 4.0, s * 0.5)
+    } else {
+        // Six Newton steps from linear seed `0.5 + 0.5 * m` converge within <= 1 ULP on `[0.25, 4)`.
+        g0 = 0.5 + 0.5 * m;
+        g1 = 0.5 * (g0 + m / g0);
+        g2 = 0.5 * (g1 + m / g1);
+        g3 = 0.5 * (g2 + m / g2);
+        g4 = 0.5 * (g3 + m / g3);
+        g5 = 0.5 * (g4 + m / g4);
+        g = 0.5 * (g5 + m / g5);
+        // Dekker split (`2^27 + 1 = 134217729.0`) computes exact residual `rem = m - g^2`.
+        p = g * g;
+        cg = 134217729.0 * g;
+        gh = cg - (cg - g);
+        gl = g - gh;
+        err = ((gh * gh - p) + 2.0 * gh * gl) + gl * gl;
+        rem = (m - p) - err;
+        // Adjust by at most 1 ULP to guarantee bit-exact IEEE-754 round-to-nearest-even.
+        ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+        ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+        refined = if rem > g * ulp_up then g + ulp_up
+            else if rem <= -(g * ulp_dn) then g - ulp_dn
+            else g;
+        refined * s
+    }
+}
+
+// Exact IEEE-754 square root (correctly rounded to nearest-even for all finite `x >= 0.0`).
+sqrt_f64(x: f64) -> f64 = if x <= 0.0 then 0.0 else sqrt_scale(x, 1.0);
+
+// Exact binary conversion of a non-negative integer (`<= 2^53`) into IEEE-754 `f64`.
+// Invoked once per row outside the `O(n^2)` inner loops to seed the denominator recurrence.
+nonneg_int_to_f64(n: int[0..]) -> f64 = loop _k {
+    initial rem: int[0..] = n;
+    initial weight = 1.0;
+    initial .acc = 0.0;
+    while rem > 0;
+    // Add exact power-of-two weight for each set bit of `n`.
+    if rem mod 2 != 0 {
+        acc' = acc + weight;
+    };
+    rem' = rem div 2;
+    weight' = weight * 2.0;
+}.acc;
+
+// Maps a single base-10 digit `0..=9` to its ASCII character (`"0"`..`"9"`).
+// Uses built-in `from_codepoint(48 + d)` matching `zed/prelude/text.zed` (zero allocation).
+dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+
+// Formats a non-negative integer in canonical base-10 decimal notation without leading zeros.
+int_to_dec(n: int[0..]) -> Utf8String {
+    if n == 0 {
+        "0"
+    } else {
+        loop _k {
+            initial rem: int[0..] = n;
+            initial .out = "";
+            while rem > 0;
+            // `rem mod 10` is statically proved in `0..=9`, making `dec_digit` total.
+            d: int[0..=9] = rem mod 10;
+            out' = dec_digit(d) ++ out;
+            rem' = rem div 10;
+        }.out
+    }
+}
+
+// Formats a fractional part `0..=999_999_999` as exactly 9 zero-padded decimal digits.
+fmt_pad9(frac: int[0..=999999999]) -> Utf8String = loop step {
+    initial rem: int[0..] = frac;
+    initial .out = "";
+    while step < 9;
+    d: int[0..=9] = rem mod 10;
+    out' = dec_digit(d) ++ out;
+    rem' = rem div 10;
+}.out;
+
+// Formats a finite IEEE-754 `f64` to 9 fractional digits (`%.9f`, round-half-to-even).
+// Scales `|x|` by `10^9`, extracts the exact 53-bit integer floor `q` and residual
+// `rem in [0.0, 1.0)` via descending binary weights `2^52 .. 2^0`, and rounds ties to even.
+fmt_f64_9(x: f64) -> Utf8String {
+    neg = x < 0.0;
+    ax = if neg then -x else x;
+    scaled = ax * 1000000000.0;
+    ext = loop bit {
+        initial .rem = scaled;
+        initial .q: int[0..] = 0;
+        initial bit_f = 4503599627370496.0;
+        initial bit_i: int[0..] = 4503599627370496;
+        while bit < 53;
+        // Subtract `2^(52 - bit)` whenever it fits, keeping `rem >= 0.0` exact in IEEE-754.
+        if rem >= bit_f {
+            rem' = rem - bit_f;
+            q' = q + bit_i;
+        };
+        bit_f' = bit_f * 0.5;
+        bit_i' = bit_i div 2;
+    };
+    q = ext.q;
+    rem = ext.rem;
+    // Apply exact IEEE-754 round-half-to-even on the residual `rem`.
+    rounded: int[0..] = if rem > 0.5 || (rem == 0.5 && q mod 2 == 1) then q + 1 else q;
+    whole: int[0..] = rounded div 1000000000;
+    frac: int[0..=999999999] = rounded mod 1000000000;
+    prefix = if neg then "-" else "";
+    prefix ++ int_to_dec(whole) ++ "." ++ fmt_pad9(frac)
+}
+
+// Parses a positive CLI vector size `N` (`1..=1_000_000`), falling back to `default_val`
+// when empty, zero, or containing non-digit bytes. Implemented as a leaf `loop` (no
+// recursion) so `n` carries zero stack-guard taint into the `O(n^2)` matrix loops.
+parse_size_arg(s: Utf8String, default_val: int[1..=1000000]) -> int[1..=1000000] {
+    len = s.byte_len;
+    if len <= 0 {
+        default_val
+    } else {
+        parsed = loop i {
+            initial .acc: int[0..=1000000] = 0;
+            initial .ok = true;
+            while i < len;
+            // Read byte `i`; `#outOfBounds` is unreachable because `i < len == s.byte_len`.
+            b = s.byte_at(i) else #outOfBounds -> 0;
+            if b >= 48 {
+                if b <= 57 {
+                    // `b - 48` lies in `0..=9`; clamp to `1_000_000` so `acc` stays bounded.
+                    next = acc * 10 + (b - 48);
+                    acc' = if next > 1000000 then 1000000 else next;
+                } else {
+                    ok' = false;
+                };
+            } else {
+                ok' = false;
+            };
+        };
+        val = parsed.acc;
+        if parsed.ok {
+            if val < 1 then default_val else val
+        } else {
+            default_val
+        }
+    }
+}
+
+// Tail-recursive inner row dot product: keeps `j` (`UnboxedI64`) and `d`, `step`, `sum`
+// (`UnboxedF64`) in hardware registers with zero heap record allocation per row.
+// Exhaustive `#outOfBounds` handling unboxes `uj` cleanly via per-value taint bitmasking.
+row_dot_loop(
+    j: int[0..=1000000],
+    n: int[1..=1000000],
+    u: [f64],
+    d: f64,
+    step: f64,
+    sum: f64,
+) -> f64 {
+    if j >= n {
+        sum
+    } else {
+        uj = u[j] else #outOfBounds -> 0.0;
+        // Preserve `(1.0 / d) * uj` rounding order to match C/Rust bit-for-bit.
+        row_dot_loop(j + 1, n, u, d + step, step + 1.0, sum + (1.0 / d) * uj)
+    }
+}
+
+// Computes row `i` of `A * u`:
+//   `A[i, j]` has denominator `d(i, j) = (i + j) * (i + j + 1) / 2 + i + 1`,
+//   so `d(i, 0) = i * (i + 1) / 2 + i + 1` and `d(i, j + 1) - d(i, j) = i + j + 1`.
+row_a_times_u(i: int[0..=1000000], n: int[1..=1000000], u: [f64]) -> f64 {
+    d0 = nonneg_int_to_f64(((i * (i + 1)) div 2) + i + 1);
+    step0 = nonneg_int_to_f64(i + 1);
+    row_dot_loop(0, n, u, d0, step0, 0.0)
+}
+
+// Computes row `i` of `A^T * u`:
+//   `A[j, i]` has denominator `d(j, i) = (i + j) * (i + j + 1) / 2 + j + 1`,
+//   so `d(0, i) = i * (i + 1) / 2 + 1` and `d(j + 1, i) - d(j, i) = i + j + 2`.
+row_at_times_u(i: int[0..=1000000], n: int[1..=1000000], u: [f64]) -> f64 {
+    d0 = nonneg_int_to_f64(((i * (i + 1)) div 2) + 1);
+    step0 = nonneg_int_to_f64(i + 2);
+    row_dot_loop(0, n, u, d0, step0, 0.0)
+}
+
+// Multiplies matrix `A` by vector `u` across all `n` rows (`O(n^2)` total work).
+eval_a_times_u(n: int[1..=1000000], u: [f64]) -> [f64] = for i in 0..<n {
+    row_a_times_u(i, n, u)
+};
+
+// Multiplies transposed matrix `A^T` by vector `u` across all `n` rows (`O(n^2)` total work).
+eval_at_times_u(n: int[1..=1000000], u: [f64]) -> [f64] = for i in 0..<n {
+    row_at_times_u(i, n, u)
+};
+
+// Applies the symmetric positive-definite operator `A^T * (A * u)`.
+eval_ata_times_u(n: int[1..=1000000], u: [f64]) -> [f64] =
+    eval_at_times_u(n, eval_a_times_u(n, u));
+
+// Executes 10 power-iteration rounds on `n`-element vectors and formats `sqrt((u . v) / (v . v))`.
+run_bench(n: int[1..=1000000]) -> Utf8String {
+    // Initialize `u = [1.0; n]` and `v = [0.0; n]` per CLBG specification.
+    u0 = for _i in 0..<n { 1.0 };
+    v0 = for _i in 0..<n { 0.0 };
+    // Run 10 coupled `(v = A^T A u, u = A^T A v)` power-iteration rounds.
+    done = loop iter {
+        initial .u = u0;
+        initial .v = v0;
+        while iter < 10;
+        v1 = eval_ata_times_u(n, u);
+        u1 = eval_ata_times_u(n, v1);
+        v' = v1;
+        u' = u1;
+    };
+    u_fin = done.u;
+    v_fin = done.v;
+    // Compute Rayleigh quotient numerator `u . v` and denominator `v . v`.
+    dots = loop i {
+        initial .vbv = 0.0;
+        initial .vv = 0.0;
+        while i < n;
+        ui = u_fin[i] else #outOfBounds -> 0.0;
+        vi = v_fin[i] else #outOfBounds -> 0.0;
+        vbv' = vbv + ui * vi;
+        vv' = vv + vi * vi;
+    };
+    fmt_f64_9(sqrt_f64(dots.vbv / dots.vv)) ++ "\n"
+}
+
+// CLI entry point: reads vector size `N` from `m.args[1]` (defaulting to smoke `N = 200`)
+// and writes the formatted 9-decimal spectral norm line to `m.stdout`.
+main(m: MainArgs) {
+    raw_n = m.args[1] else #outOfBounds -> "200";
+    n = parse_size_arg(raw_n, 200);
+    out = run_bench(n);
+    m.stdout <- out;
+}
