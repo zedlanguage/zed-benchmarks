@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "manifest.json"
 BUILD_DIR = ROOT / "build"
 
-NATIVE_LANGS = {"c", "cpp", "rust", "go"}
+NATIVE_LANGS = {"c", "cpp", "rust", "go", "zed"}
 WARM_SUPPORTED_LANGS = {"java", "julia"}
 PMU_EVENTS = ["instructions", "cycles", "branch-misses", "cache-misses"]
 
@@ -72,6 +72,8 @@ def build_target(manifest: dict, bench: str, lang: str) -> None:
     if lang == "java":
         (BUILD_DIR / bench / "java").mkdir(parents=True, exist_ok=True)
     cmd = resolve_cmd(build_tmpl, bench, 0)
+    if lang == "zed" and cmd and cmd[0] == "zedc":
+        cmd[0] = os.environ.get("ZEDC", "zedc")
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
@@ -194,6 +196,7 @@ def collect_toolchain_versions() -> dict[str, str]:
         "java": ["java", "-version"],
         "julia": ["julia", "--version"],
         "python": ["python3", "--version"],
+        "zed": [os.environ.get("ZEDC", "zedc"), "--version"],
     }
     versions: dict[str, str] = {}
     for lang, cmd in probes.items():

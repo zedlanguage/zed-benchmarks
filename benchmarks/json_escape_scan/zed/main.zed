@@ -64,9 +64,6 @@ local ESC_CHARS = [34, 92, 110, 116, 114, 98, 102, 47];
 
 local PUNCT_CHARS = [123, 125, 91, 93, 58, 44, 32, 45];
 
-// Advances the shared 31-bit linear congruential generator.
-local next_rng(state: U31) -> U31 = bitAnd(state * 1103515245 + 12345, 2147483647);
-
 // Maps a base-10 digit (0..=9) or hex nibble (0..=15) via from_codepoint.
 local dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 
@@ -109,72 +106,70 @@ local parse_nonneg_int(s: Utf8String, fallback: int[0..]) -> int[0..] = parse_di
   fallback,
 );
 
-// Extracts decimal ASCII digits of a positive integer in reverse into rev.
-local push_pos_digits_rev(v: int[0..], rev: [Byte]) -> [Byte] = if v == 0 then rev else push_pos_digits_rev(
-  v div 10,
-  rev.push(48 + v mod 10),
-);
-
-// Emits reversed ASCII digits from index idx down to 0 into buf.
-local emit_rev_digits(rev: [Byte], idx: int, buf: [Byte]) -> [Byte] = if idx < 0 { buf } else {
-  d = rev[idx] else #outOfBounds -> 48;
-  emit_rev_digits(rev, idx - 1, buf.push(d))
-};
-
-// Appends the signed ASCII decimal encoding of v into buf.
-local push_signed_dec(v: int, buf: [Byte]) -> [Byte] = if v == 0 { buf.push(48) } else {
-  buf1 = if v < 0 then buf.push(45) else buf;
-  rev = push_pos_digits_rev(abs(v), []);
-  emit_rev_digits(rev, rev.len() - 1, buf1)
-};
-
-// Appends msg_len synthetic JSON message items (escapes, control chars, 2-byte
-// UTF-8 pairs, punctuation, digits, and ASCII letters) into flat pool_bytes.
-local build_msg_bytes(k: int[0..=31], msg_len: int[8..=31], rng: U31, buf: [Byte]) -> (U31, [Byte]) = if k
-  >= msg_len { (rng, buf) } else {
-  s1 = next_rng(rng);
-  t = s1 mod 100;
-  s2 = next_rng(s1);
-  next_buf = if t < 6 { buf.push(92).push(ESC_CHARS[bitAnd(s2, 7)]) } else if t < 11 {
-    buf.push(bitAnd(s2, 31))
-  } else if t < 16 { buf.push(195).push(128 + bitAnd(s2, 63)) } else if t < 24 {
-    buf.push(PUNCT_CHARS[bitAnd(s2, 7)])
-  } else if t < 42 { buf.push(48 + s2 mod 10) } else {
-    c = s2 mod 52;
-    ch = if c < 26 then 97 + c else 65 + (c - 26);
-    buf.push(ch)
-  };
-  build_msg_bytes(k + 1, msg_len, s2, next_buf)
-};
-
 // Synthesizes all 2,048 deterministic JSON records into one flat byte buffer
-// plus parallel (starts, ends) slice tables to avoid nested array indirection.
-local build_pool_loop(idx: int[0..=2048], rng: U31, bytes: [Byte], starts: [PoolPos], ends: [PoolPos]) -> (
-  [Byte],
-  [PoolPos],
-  [PoolPos],
-) = if idx >= POOL_SIZE { (bytes, starts, ends) } else {
-  raw_start = bytes.len();
-  rec_start = if raw_start <= 200000 then raw_start else 200000;
-  s1 = next_rng(rng);
-  id_val = s1 mod 100000;
-  s2 = next_rng(s1);
-  score_val = s2 mod 2001 - 1000;
-  s3 = next_rng(s2);
-  msg_len = 8 + s3 mod 24;
-  // Emit record prefix: {"id":<id_val>,"v":<score_val>,"m":"
-  b1 = bytes.push(123).push(34).push(105).push(100).push(34).push(58);
-  b2 = push_signed_dec(id_val, b1);
-  b3 = b2.push(44).push(34).push(118).push(34).push(58);
-  b4 = push_signed_dec(score_val, b3);
-  b5 = b4.push(44).push(34).push(109).push(34).push(58).push(34);
-  (s4, b6) = build_msg_bytes(0, msg_len, s3, b5);
-  // Emit closing quote and brace: "}
-  b7 = b6.push(34).push(125);
-  raw_end = b7.len();
-  rec_end = if raw_end <= 200000 then raw_end else 200000;
-  build_pool_loop(idx + 1, s4, b7, starts.push(rec_start), ends.push(rec_end))
-};
+// plus parallel (starts, ends) slice tables using a pure leaf loop (zero helper
+// calls) so pool_bytes, starts, and ends carry zero stack-guard taint into
+// scan_record and every `else #outOfBounds ->` unboxes cleanly in registers.
+local build_pool(seed: U31) -> ([Byte], [PoolPos], [PoolPos]) {
+  pool = loop idx {
+    initial rng: U31 = seed;
+    initial .bytes: [Byte] = [];
+    initial .starts: [PoolPos] = [];
+    initial .ends: [PoolPos] = [];
+    while idx < POOL_SIZE;
+    raw_start = bytes.len();
+    rec_start: PoolPos = if raw_start <= 200000 then raw_start else 200000;
+    s1: U31 = bitAnd(rng * 1103515245 + 12345, 2147483647);
+    id_val = s1 mod 100000;
+    s2: U31 = bitAnd(s1 * 1103515245 + 12345, 2147483647);
+    score_val = s2 mod 2001 - 1000;
+    s3: U31 = bitAnd(s2 * 1103515245 + 12345, 2147483647);
+    msg_len = 8 + s3 mod 24;
+    // Emit record prefix: {"id":<id_val>,"v":<score_val>,"m":"
+    b1 = bytes.push(123).push(34).push(105).push(100).push(34).push(58);
+    b2a = if id_val >= 10000 then b1.push(48 + id_val div 10000 mod 10) else b1;
+    b2b = if id_val >= 1000 then b2a.push(48 + id_val div 1000 mod 10) else b2a;
+    b2c = if id_val >= 100 then b2b.push(48 + id_val div 100 mod 10) else b2b;
+    b2d = if id_val >= 10 then b2c.push(48 + id_val div 10 mod 10) else b2c;
+    b2 = b2d.push(48 + id_val mod 10);
+    b3 = b2.push(44).push(34).push(118).push(34).push(58);
+    b4s = if score_val < 0 then b3.push(45) else b3;
+    asv = if score_val < 0 then -score_val else score_val;
+    b4a = if asv >= 1000 then b4s.push(48 + asv div 1000 mod 10) else b4s;
+    b4b = if asv >= 100 then b4a.push(48 + asv div 100 mod 10) else b4a;
+    b4c = if asv >= 10 then b4b.push(48 + asv div 10 mod 10) else b4b;
+    b4 = b4c.push(48 + asv mod 10);
+    b5 = b4.push(44).push(34).push(109).push(34).push(58).push(34);
+    // Emit msg_len synthetic message bytes (escapes, control chars, UTF-8, ASCII).
+    msg = loop k {
+      initial .mrng: U31 = s3;
+      initial .mbuf: [Byte] = b5;
+      while k < msg_len;
+      ms1: U31 = bitAnd(mrng * 1103515245 + 12345, 2147483647);
+      t = ms1 mod 100;
+      ms2: U31 = bitAnd(ms1 * 1103515245 + 12345, 2147483647);
+      mbuf' = if t < 6 { mbuf.push(92).push(ESC_CHARS[bitAnd(ms2, 7)]) } else if t < 11 {
+        mbuf.push(bitAnd(ms2, 31))
+      } else if t < 16 { mbuf.push(195).push(128 + bitAnd(ms2, 63)) } else if t < 24 {
+        mbuf.push(PUNCT_CHARS[bitAnd(ms2, 7)])
+      } else if t < 42 { mbuf.push(48 + ms2 mod 10) } else {
+        c = ms2 mod 52;
+        ch = if c < 26 then 97 + c else 65 + (c - 26);
+        mbuf.push(ch)
+      };
+      mrng' = ms2;
+    };
+    // Emit closing quote and brace: "}
+    b7 = msg.mbuf.push(34).push(125);
+    raw_end = b7.len();
+    rec_end: PoolPos = if raw_end <= 200000 then raw_end else 200000;
+    rng' = msg.mrng;
+    bytes' = b7;
+    starts' = starts.push(rec_start);
+    ends' = ends.push(rec_end);
+  };
+  (pool.bytes, pool.starts, pool.ends)
+}
 
 // Scans one record slice pool_bytes[pos..<end_pos] in a single zero-frame
 // self-tail-call loop with unboxed bounded accumulators, a branchless 256-entry
@@ -198,7 +193,7 @@ local scan_record(
   fsum = if cs >= -1000000000 && cs <= 1000000000 then cs else r_sum;
   (r_en, r_es, r_tk, r_ob, fsum, rchk)
 } else {
-  b = pool_bytes[pos] else 32;
+  b = pool_bytes[pos] else #outOfBounds -> 32;
   // Branchless 256-entry .rodata LUT classifying every byte into 1..=11.
   cls = match b {
     34 -> 1,
@@ -277,8 +272,8 @@ local scan_all_records(
 } else {
   // Pool index formula matches all reference implementations: ((i * 131) + (i >> 4)) & 2047.
   pidx = bitAnd(i * 131 + i div 16, 2047);
-  s_pos = starts[pidx] else 0;
-  e_pos = ends[pidx] else 0;
+  s_pos = starts[pidx] else #outOfBounds -> 0;
+  e_pos = ends[pidx] else #outOfBounds -> 0;
   (r_en, r_es, r_tk, r_ob, r_vs, rchk) = scan_record(pool_bytes, s_pos, e_pos, 0, 0, 0, 0, 0, 0, 0, 0);
   // Combine global 56-bit checksum via 48/8-bit split so intermediates stay in i64.
   lo = bitAnd(chk, SPLIT48_MASK);
@@ -303,7 +298,7 @@ local scan_all_records(
 // Runs json_escape_scan over raw_n records (capped at 10^8) and returns stdout.
 run_bench(raw_n: int[0..]) -> Utf8String {
   n = if raw_n <= 100000000 then raw_n else 100000000;
-  (pool_bytes, starts, ends) = build_pool_loop(0, 987654321, [], [], []);
+  (pool_bytes, starts, ends) = build_pool(987654321);
   (esc_needed, esc_seqs, tokens, out_bytes, val_sum, chk) = scan_all_records(
     0,
     n,

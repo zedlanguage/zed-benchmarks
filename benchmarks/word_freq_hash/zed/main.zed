@@ -160,9 +160,9 @@ local table_inc(slot: SlotIdx, key: WordKey, keys: [WordKey], counts: [WordCnt],
   [WordCnt],
   UniqueCnt,
 ) {
-  cur = keys[slot] else 0;
+  cur = keys[slot] else #outOfBounds -> 0;
   if cur == key {
-    cnt = counts[slot] else 0;
+    cnt = counts[slot] else #outOfBounds -> 0;
     ncnt = if cnt < 100000000 then cnt + 1 else 100000000;
     (keys, set_cnt(counts, slot, ncnt), unique)
   } else if cur == 0 {
@@ -203,7 +203,7 @@ local scan_corpus(
     (k2, c2, ntw, u2)
   } else { (keys, counts, total_words, unique) }
 } else {
-  b = buf[idx] else 32;
+  b = buf[idx] else #outOfBounds -> 32;
   next_idx = if idx < 200000000 then idx + 1 else 200000000;
   if b is int[65..=90, 97..=122] {
     // Lowercase ASCII uppercase (65..=90) and pack 5-bit letter code (1..=26).

@@ -8,73 +8,14 @@
 //   Matches the single-threaded C/C++/Rust reference implementations bit-for-bit.
 //
 // Performance & numerical accuracy notes:
-//   - Both `row_a_times_u` and `row_at_times_u` advance the integer denominator `d` in `f64`
-//     via its exact first-order recurrence (`d += step; step += 1.0`), which is bit-exact for
-//     every `n <= 2^26` and removes all integer-to-float conversion from the `O(n^2)` inner loop.
-//   - The `O(n^2)` inner dot product (`row_dot_loop`) is self-tail-recursive so `j`, `d`, `step`,
-//     and `sum` stay unboxed in CPU registers with zero per-row heap allocation.
-//   - `sqrt_f64` performs range reduction + 6 unrolled Newton steps + Dekker error-free ULP
-//     refinement to produce bit-exact IEEE-754 nearest-even square roots.
-
-// Tail-recursive power-of-four range reduction into `[0.25, 4.0)` followed by 6 unrolled
-// Newton-Raphson steps and a Dekker error-free residual check for exact IEEE-754 rounding.
-// Self-tail-recursive so zero heap records are allocated (unlike record-returning loops).
-sqrt_scale(m: f64, s: f64) -> f64 {
-    if m >= 16777216.0 {
-        // Coarse downward shift by `2^-24` (`s` scales by `2^12 = 4096.0`).
-        sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
-    } else if m < 0.000000059604644775390625 {
-        // Coarse upward shift by `2^24` (`s` scales by `2^-12 = 1/4096`).
-        sqrt_scale(m * 16777216.0, s * 0.000244140625)
-    } else if m >= 4.0 {
-        // Fine downward shift by `2^-2` (`s` scales by `2`).
-        sqrt_scale(m * 0.25, s * 2.0)
-    } else if m < 0.25 {
-        // Fine upward shift by `2^2` (`s` scales by `0.5`).
-        sqrt_scale(m * 4.0, s * 0.5)
-    } else {
-        // Six Newton steps from linear seed `0.5 + 0.5 * m` converge within <= 1 ULP on `[0.25, 4)`.
-        g0 = 0.5 + 0.5 * m;
-        g1 = 0.5 * (g0 + m / g0);
-        g2 = 0.5 * (g1 + m / g1);
-        g3 = 0.5 * (g2 + m / g2);
-        g4 = 0.5 * (g3 + m / g3);
-        g5 = 0.5 * (g4 + m / g4);
-        g = 0.5 * (g5 + m / g5);
-        // Dekker split (`2^27 + 1 = 134217729.0`) computes exact residual `rem = m - g^2`.
-        p = g * g;
-        cg = 134217729.0 * g;
-        gh = cg - (cg - g);
-        gl = g - gh;
-        err = ((gh * gh - p) + 2.0 * gh * gl) + gl * gl;
-        rem = (m - p) - err;
-        // Adjust by at most 1 ULP to guarantee bit-exact IEEE-754 round-to-nearest-even.
-        ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
-        ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
-        refined = if rem > g * ulp_up then g + ulp_up
-            else if rem <= -(g * ulp_dn) then g - ulp_dn
-            else g;
-        refined * s
-    }
-}
-
-// Exact IEEE-754 square root (correctly rounded to nearest-even for all finite `x >= 0.0`).
-sqrt_f64(x: f64) -> f64 = if x <= 0.0 then 0.0 else sqrt_scale(x, 1.0);
-
-// Exact binary conversion of a non-negative integer (`<= 2^53`) into IEEE-754 `f64`.
-// Invoked once per row outside the `O(n^2)` inner loops to seed the denominator recurrence.
-nonneg_int_to_f64(n: int[0..]) -> f64 = loop _k {
-    initial rem: int[0..] = n;
-    initial weight = 1.0;
-    initial .acc = 0.0;
-    while rem > 0;
-    // Add exact power-of-two weight for each set bit of `n`.
-    if rem mod 2 != 0 {
-        acc' = acc + weight;
-    };
-    rem' = rem div 2;
-    weight' = weight * 2.0;
-}.acc;
+//   - `eval_mat_loop` fuses the outer row sweep and inner `O(n^2)` dot product into one
+//     leaf self-tail-recursive function with exact first-order `f64` denominator recurrences
+//     (`d0 += step0 +/- 1.0`, `d += step`, `step += 1.0`), eliminating all non-tail calls,
+//     integer-to-float conversions, and stack-guard taint so `u[j] else #outOfBounds -> 0.0`
+//     unboxes cleanly in hardware FP registers with zero per-row heap allocation.
+//   - Uses the prelude `@intrinsic("math.sqrt")` `sqrt` function, which lowers directly to
+//     hardware `sqrtsd` on x86-64 (pruning the pure-Zed fallback body via IR tree-shaking)
+//     for exact IEEE-754 nearest-even square roots.
 
 // Maps a single base-10 digit `0..=9` to its ASCII character (`"0"`..`"9"`).
 // Uses built-in `from_codepoint(48 + d)` matching `zed/prelude/text.zed` (zero allocation).
@@ -173,57 +114,47 @@ parse_size_arg(s: Utf8String, default_val: int[1..=1000000]) -> int[1..=1000000]
     }
 }
 
-// Tail-recursive inner row dot product: keeps `j` (`UnboxedI64`) and `d`, `step`, `sum`
-// (`UnboxedF64`) in hardware registers with zero heap record allocation per row.
-// Exhaustive `#outOfBounds` handling unboxes `uj` cleanly via per-value taint bitmasking.
-row_dot_loop(
+// Leaf self-tail-recursive matrix-vector multiply for both `A * u` (`step0 = 1.0, d0_delta = 1.0`)
+// and `A^T * u` (`step0 = 2.0, d0_delta = -1.0`). Zero non-tail calls keep `u` free of stack-guard
+// taint so `u[j] else #outOfBounds -> 0.0` unboxes directly into `UnboxedF64` hardware registers.
+eval_mat_loop(
+    i: int[0..=1000000],
     j: int[0..=1000000],
     n: int[1..=1000000],
     u: [f64],
+    d0: f64,
+    step0: f64,
+    d0_delta: f64,
     d: f64,
     step: f64,
     sum: f64,
-) -> f64 {
-    if j >= n {
-        sum
+    out: [f64],
+) -> [f64] {
+    if i >= n {
+        out
+    } else if j >= n {
+        // Advance row-start denominator (`d0(i + 1) = d0(i) + step0(i) + d0_delta`) and push row sum.
+        nd0 = d0 + step0 + d0_delta;
+        nstep0 = step0 + 1.0;
+        eval_mat_loop(i + 1, 0, n, u, nd0, nstep0, d0_delta, nd0, nstep0, 0.0, out.push(sum))
     } else {
         uj = u[j] else #outOfBounds -> 0.0;
         // Preserve `(1.0 / d) * uj` rounding order to match C/Rust bit-for-bit.
-        row_dot_loop(j + 1, n, u, d + step, step + 1.0, sum + (1.0 / d) * uj)
+        eval_mat_loop(
+            i,
+            j + 1,
+            n,
+            u,
+            d0,
+            step0,
+            d0_delta,
+            d + step,
+            step + 1.0,
+            sum + (1.0 / d) * uj,
+            out,
+        )
     }
 }
-
-// Computes row `i` of `A * u`:
-//   `A[i, j]` has denominator `d(i, j) = (i + j) * (i + j + 1) / 2 + i + 1`,
-//   so `d(i, 0) = i * (i + 1) / 2 + i + 1` and `d(i, j + 1) - d(i, j) = i + j + 1`.
-row_a_times_u(i: int[0..=1000000], n: int[1..=1000000], u: [f64]) -> f64 {
-    d0 = nonneg_int_to_f64(((i * (i + 1)) div 2) + i + 1);
-    step0 = nonneg_int_to_f64(i + 1);
-    row_dot_loop(0, n, u, d0, step0, 0.0)
-}
-
-// Computes row `i` of `A^T * u`:
-//   `A[j, i]` has denominator `d(j, i) = (i + j) * (i + j + 1) / 2 + j + 1`,
-//   so `d(0, i) = i * (i + 1) / 2 + 1` and `d(j + 1, i) - d(j, i) = i + j + 2`.
-row_at_times_u(i: int[0..=1000000], n: int[1..=1000000], u: [f64]) -> f64 {
-    d0 = nonneg_int_to_f64(((i * (i + 1)) div 2) + 1);
-    step0 = nonneg_int_to_f64(i + 2);
-    row_dot_loop(0, n, u, d0, step0, 0.0)
-}
-
-// Multiplies matrix `A` by vector `u` across all `n` rows (`O(n^2)` total work).
-eval_a_times_u(n: int[1..=1000000], u: [f64]) -> [f64] = for i in 0..<n {
-    row_a_times_u(i, n, u)
-};
-
-// Multiplies transposed matrix `A^T` by vector `u` across all `n` rows (`O(n^2)` total work).
-eval_at_times_u(n: int[1..=1000000], u: [f64]) -> [f64] = for i in 0..<n {
-    row_at_times_u(i, n, u)
-};
-
-// Applies the symmetric positive-definite operator `A^T * (A * u)`.
-eval_ata_times_u(n: int[1..=1000000], u: [f64]) -> [f64] =
-    eval_at_times_u(n, eval_a_times_u(n, u));
 
 // Executes 10 power-iteration rounds on `n`-element vectors and formats `sqrt((u . v) / (v . v))`.
 run_bench(n: int[1..=1000000]) -> Utf8String {
@@ -235,8 +166,10 @@ run_bench(n: int[1..=1000000]) -> Utf8String {
         initial .u = u0;
         initial .v = v0;
         while iter < 10;
-        v1 = eval_ata_times_u(n, u);
-        u1 = eval_ata_times_u(n, v1);
+        au = eval_mat_loop(0, 0, n, u, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, []);
+        v1 = eval_mat_loop(0, 0, n, au, 1.0, 2.0, -1.0, 1.0, 2.0, 0.0, []);
+        av = eval_mat_loop(0, 0, n, v1, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, []);
+        u1 = eval_mat_loop(0, 0, n, av, 1.0, 2.0, -1.0, 1.0, 2.0, 0.0, []);
         v' = v1;
         u' = u1;
     };
@@ -252,7 +185,7 @@ run_bench(n: int[1..=1000000]) -> Utf8String {
         vbv' = vbv + ui * vi;
         vv' = vv + vi * vi;
     };
-    fmt_f64_9(sqrt_f64(dots.vbv / dots.vv)) ++ "\n"
+    fmt_f64_9(sqrt(dots.vbv / dots.vv)) ++ "\n"
 }
 
 // CLI entry point: reads vector size `N` from `m.args[1]` (defaulting to smoke `N = 200`)

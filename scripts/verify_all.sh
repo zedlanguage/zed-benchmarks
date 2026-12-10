@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build and verify all 8 x 7 = 56 reference benchmark implementations for
-# bit-identical stdout parity across C, C++, Rust, Go, Java, Julia, and Python.
+# Build and verify all 8 x 8 = 64 benchmark implementations for bit-identical
+# stdout parity across C, C++, Rust, Go, Java, Julia, Python, and Zed.
 #
 # Usage:
 #   scripts/verify_all.sh [--build-only | --run-only] [--mode smoke|bench] [--langs c,cpp,...]
@@ -59,7 +59,7 @@ BENCHMARKS=(
     graph_dijkstra
 )
 
-ALL_LANGS=(c cpp rust go java julia python)
+ALL_LANGS=(c cpp rust go java julia python zed)
 if [[ -n "$LANG_FILTER" ]]; then
     IFS=',' read -r -a LANGS <<< "$LANG_FILTER"
 else
@@ -126,6 +126,10 @@ build_one() {
             python3 -m py_compile "$src_dir/main.py"
             rm -rf "$src_dir/__pycache__"
             ;;
+        zed)
+            "${ZEDC:-zedc}" build --dot-assign --strip --no-dwarf \
+                -o "$out_dir/zed" "$src_dir/main.zed"
+            ;;
         *)
             echo "Unsupported language: $lang" >&2
             exit 2
@@ -148,6 +152,7 @@ run_one() {
         java)   java -cp "$out_dir/java" Main "$n" ;;
         julia)  julia -O3 --startup-file=no "$src_dir/main.jl" "$n" ;;
         python) python3 "$src_dir/main.py" "$n" ;;
+        zed)    "$out_dir/zed" "$n" ;;
         *)
             echo "Unsupported language: $lang" >&2
             exit 2

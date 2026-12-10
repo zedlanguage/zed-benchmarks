@@ -13,8 +13,9 @@
 //   - `body0_vel`..`body4_vel` evaluate each body's four pairwise velocity impulses in exact
 //     `(i, j)` pair order (`0 <= i < j < 5`) and exact `(d * m) * mag` parenthesization so
 //     every function stays compact (`<= 60` LOC) while remaining IEEE-754 bit-identical.
-//   - `sqrt_f64` uses range reduction + 6 unrolled Newton steps + Dekker error-free ULP
-//     refinement for exact IEEE-754 nearest-even rounding.
+//   - Uses the prelude `@intrinsic("math.sqrt")` `sqrt` function, which lowers directly to
+//     hardware `sqrtsd` on x86-64 (pruning the pure-Zed fallback body via IR tree-shaking)
+//     for exact IEEE-754 nearest-even rounding at native hardware speed.
 
 // Single celestial body with Cartesian position (AU), velocity (AU/year), and mass (solar units).
 struct Body {
@@ -35,50 +36,6 @@ struct SolarSystem {
     b3: Body,
     b4: Body,
 }
-
-// Tail-recursive power-of-four range reduction into `[0.25, 4.0)` followed by 6 unrolled
-// Newton-Raphson steps and Dekker error-free ULP refinement. Zero heap allocations.
-sqrt_scale(m: f64, s: f64) -> f64 {
-    if m >= 16777216.0 {
-        // Coarse downward shift by `2^-24` (`s` scales by `2^12 = 4096.0`).
-        sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
-    } else if m < 0.000000059604644775390625 {
-        // Coarse upward shift by `2^24` (`s` scales by `2^-12 = 1/4096`).
-        sqrt_scale(m * 16777216.0, s * 0.000244140625)
-    } else if m >= 4.0 {
-        // Fine downward shift by `2^-2` (`s` scales by `2`).
-        sqrt_scale(m * 0.25, s * 2.0)
-    } else if m < 0.25 {
-        // Fine upward shift by `2^2` (`s` scales by `0.5`).
-        sqrt_scale(m * 4.0, s * 0.5)
-    } else {
-        // 6 unrolled Newton-Raphson iterations from `0.5 + 0.5 * m` hit full 53-bit precision.
-        g0 = 0.5 + 0.5 * m;
-        g1 = 0.5 * (g0 + m / g0);
-        g2 = 0.5 * (g1 + m / g1);
-        g3 = 0.5 * (g2 + m / g2);
-        g4 = 0.5 * (g3 + m / g3);
-        g5 = 0.5 * (g4 + m / g4);
-        g = 0.5 * (g5 + m / g5);
-        // Dekker split (`2^27 + 1 = 134217729.0`) evaluates exact `rem = m - g^2`.
-        p = g * g;
-        cg = 134217729.0 * g;
-        gh = cg - (cg - g);
-        gl = g - gh;
-        err = ((gh * gh - p) + 2.0 * gh * gl) + gl * gl;
-        rem = (m - p) - err;
-        // Adjust by at most 1 ULP for bit-exact IEEE-754 round-to-nearest-even.
-        ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
-        ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
-        refined = if rem > g * ulp_up then g + ulp_up
-            else if rem <= -(g * ulp_dn) then g - ulp_dn
-            else g;
-        refined * s
-    }
-}
-
-// Exact IEEE-754 square root (correctly rounded to nearest-even for all finite `x >= 0.0`).
-sqrt_f64(x: f64) -> f64 = if x <= 0.0 then 0.0 else sqrt_scale(x, 1.0);
 
 // Maps a single base-10 digit `0..=9` to its ASCII character (`"0"`..`"9"`).
 // Uses built-in `from_codepoint(48 + d)` matching `zed/prelude/text.zed` (zero allocation).
@@ -257,7 +214,7 @@ pair_potential(a: Body, b: Body) -> f64 {
     dx = a.x - b.x;
     dy = a.y - b.y;
     dz = a.z - b.z;
-    dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+    dist = sqrt(dx * dx + dy * dy + dz * dz);
     (a.mass * b.mass) / dist
 }
 
@@ -286,7 +243,7 @@ energy(sys: SolarSystem) -> f64 {
 // Gravitational impulse factor `dt / (r^2 * sqrt(r^2))` for relative displacement `(dx, dy, dz)`.
 pair_mag(dx: f64, dy: f64, dz: f64, dt: f64) -> f64 {
     d2 = dx * dx + dy * dy + dz * dz;
-    dt / (d2 * sqrt_f64(d2))
+    dt / (d2 * sqrt(d2))
 }
 
 // Single-axis velocity update for Body 0 (Sun): subtracts impulses from pairs `(0, 1..4)`

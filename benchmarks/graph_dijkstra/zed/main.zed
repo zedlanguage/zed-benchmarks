@@ -140,7 +140,7 @@ local heap_sift_up(heap: [HeapWord], idx: VIdx, val: HeapWord) -> [HeapWord] = i
   set_heap(heap, 0, val)
 } else {
   parent = (idx - 1) div 2;
-  pv = heap[parent] else 0;
+  pv = heap[parent] else #outOfBounds -> 0;
   if val < pv { heap_sift_up(set_heap(heap, idx, pv), parent, val) } else { set_heap(heap, idx, val) }
 };
 
@@ -157,10 +157,10 @@ local heap_push(heap: [HeapWord], hsize: VIdx, val: HeapWord) -> ([HeapWord], VI
 local heap_sift_down(heap: [HeapWord], hsize: VIdx, idx: VIdx, val: HeapWord) -> [HeapWord] {
   left = idx * 2 + 1;
   if left >= hsize { set_heap(heap, idx, val) } else {
-    lv = heap[left] else 0;
+    lv = heap[left] else #outOfBounds -> 0;
     right = left + 1;
     has_right = right < hsize;
-    rv = if has_right then (heap[right] else 4000000000000000000) else 4000000000000000000;
+    rv = if has_right then (heap[right] else #outOfBounds -> 4000000000000000000) else 4000000000000000000;
     use_right = has_right && rv < lv;
     best_idx = if use_right then right else left;
     best_val = if use_right then rv else lv;
@@ -173,10 +173,10 @@ local heap_sift_down(heap: [HeapWord], hsize: VIdx, idx: VIdx, val: HeapWord) ->
 
 // Extracts the minimum packed entry at heap[0] and restores heap[0..<(hsize - 1)].
 local heap_pop(heap: [HeapWord], hsize: int[1..=16000000]) -> (HeapWord, [HeapWord], VIdx) {
-  top = heap[0] else 0;
+  top = heap[0] else #outOfBounds -> 0;
   new_size = hsize - 1;
   if new_size == 0 { (top, heap, 0) } else {
-    last_val = heap[new_size] else 0;
+    last_val = heap[new_size] else #outOfBounds -> 0;
     (top, heap_sift_down(heap, new_size, 0, last_val), new_size)
   }
 }
@@ -188,13 +188,13 @@ local relax_edge(edges: [EdgeWord], eidx: EIdx, d: Dist, dist: [Dist], heap: [He
   [HeapWord],
   VIdx,
 ) {
-  packed = edges[eidx] else 0;
+  packed = edges[eidx] else #outOfBounds -> 0;
   raw_v = packed div WT_SHIFT;
   v = if raw_v <= 16000000 then raw_v else 0;
   w = bitAnd(packed, WT_MASK);
   cand_nd = d + w;
   nd = if cand_nd <= 1000000000000000000 then cand_nd else INF_DIST;
-  dv = dist[v] else INF_DIST;
+  dv = dist[v] else #outOfBounds -> INF_DIST;
   if nd < dv {
     dist2 = set_dist(dist, v, nd);
     cand_hw = nd * NODE_SHIFT + v;
@@ -213,7 +213,7 @@ local dijkstra_loop(edges: [EdgeWord], dist: [Dist], heap: [HeapWord], hsize: VI
   d = if raw_d <= 1000000000000000000 then raw_d else INF_DIST;
   raw_u = bitAnd(top, NODE_MASK);
   u = if raw_u <= 16000000 then raw_u else 0;
-  du = dist[u] else INF_DIST;
+  du = dist[u] else #outOfBounds -> INF_DIST;
   if d > du {
     // Stale heap entry superseded by a shorter path already settled.
     dijkstra_loop(edges, dist, h1, hs1)
@@ -241,7 +241,7 @@ local summarize_dist(
   sum_dist: DistSum,
   chk: U56,
 ) -> (VIdx, Dist, DistSum, U56) = if idx >= n { (reachable, max_dist, sum_dist, chk) } else {
-  dv = dist[idx] else INF_DIST;
+  dv = dist[idx] else #outOfBounds -> INF_DIST;
   // chk <= 2^56 - 1 and dv <= 10^18, so chk * 31 + dv <= 3.23e18 < i64::MAX.
   next_chk = bitAnd(chk * 31 + dv, MASK56);
   next_idx = if idx < 16000000 then idx + 1 else 16000000;

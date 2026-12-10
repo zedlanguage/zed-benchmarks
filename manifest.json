@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite": "zed-benchmarks",
-  "description": "Standalone cross-language benchmark suite with idiomatic, single-threaded reference implementations across C, C++, Rust, Go, Java, Julia, and Python, plus a reserved slot for Zed.",
+  "description": "Standalone cross-language benchmark suite with idiomatic, single-threaded reference implementations across C, C++, Rust, Go, Java, Julia, Python, and Zed.",
   "languages": {
     "c": {
       "status": "active",
@@ -121,11 +121,22 @@
       ]
     },
     "zed": {
-      "status": "pending",
+      "status": "active",
       "source_rel": "zed/main.zed",
-      "build_cmd": null,
-      "run_cmd": null,
-      "notes": "Reserved for Zed standalone AOT benchmark ports."
+      "build_cmd": [
+        "zedc",
+        "build",
+        "--dot-assign",
+        "--strip",
+        "--no-dwarf",
+        "-o",
+        "{build}/{bench}/zed",
+        "{root}/benchmarks/{bench}/zed/main.zed"
+      ],
+      "run_cmd": [
+        "{build}/{bench}/zed",
+        "{n}"
+      ]
     }
   },
   "benchmarks": {
