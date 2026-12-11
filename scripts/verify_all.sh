@@ -127,7 +127,7 @@ build_one() {
             rm -rf "$src_dir/__pycache__"
             ;;
         zed)
-            "${ZEDC:-zedc}" build --dot-assign --strip --no-dwarf \
+            "${ZEDC:-zedc}" build --dot-assign --strip --no-dwarf --opt speed \
                 -o "$out_dir/zed" "$src_dir/main.zed"
             ;;
         *)

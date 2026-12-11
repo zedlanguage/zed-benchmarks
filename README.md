@@ -1,6 +1,6 @@
 # zed-benchmarks
 
-Standalone cross-language benchmark suite comparing single-threaded performance, memory footprint, executable size, and hardware performance counters across **C, C++, Rust, Go, Java, Julia, Python**, and upcoming **Zed** standalone AOT ports.
+Standalone cross-language benchmark suite comparing single-threaded performance, memory footprint, executable size, and hardware performance counters across **C, C++, Rust, Go, Java, Julia, Python, and Zed** standalone AOT executables.
 
 ## Benchmark Selection (8 Workloads Across 6+ Domains)
 
@@ -25,22 +25,23 @@ Standalone cross-language benchmark suite comparing single-threaded performance,
    - **Java:** `javac` + `java` (both cold process and warm steady-state JIT timing via `ZED_BENCH_WARM_ITERS`)
    - **Julia:** `julia -O3 --startup-file=no ...` (both cold process and warm steady-state JIT timing via `ZED_BENCH_WARM_ITERS`)
    - **Python:** `python3 ...` (standard library only)
+   - **Zed:** `zedc build --dot-assign --strip --no-dwarf --opt speed ...` (pure `DotAssign` Zed, zero `unsafe`, `< 1 MB` stripped standalone ELF, zero compiler symbols/RPATHs)
 2. **100% offline, zero external dependencies.** Every implementation builds and runs using only its language's standard library.
-3. **Bit-identical canonical stdout across all 7 languages.** Every benchmark accepts a single integer CLI parameter `N` (defaulting to `bench_n`) and produces deterministic stdout verified by SHA-256 across all 7 implementations on both `smoke_n` and `bench_n`.
-4. **Honest measurement.** `scripts/run_bench.py` supports CPU core pinning (`--pin-cores`), multi-sample median and IQR wall-clock reporting, cold vs. warm timing for JIT runtimes (Java, Julia), peak RSS via `/usr/bin/time -v`, stripped native executable size, and hardware PMU counters (`instructions`, `cycles`, `branch-misses`, `cache-misses`) via `perf stat`.
+3. **Bit-identical canonical stdout across all 8 languages.** Every benchmark accepts a single integer CLI parameter `N` and produces deterministic stdout verified by SHA-256 across all 8 implementations (`64/64`) on both `smoke_n` and `bench_n`.
+4. **Honest measurement.** `scripts/run_bench.py` supports CPU core pinning (`--pin-cores`), multi-sample median and IQR wall-clock reporting, cold vs. warm timing for JIT runtimes (Java, Julia), peak RSS via `/usr/bin/time -v`, stripped native executable size, hardware PMU counters (`instructions:u`, `cycles:u`, `branch-misses:u`, `cache-misses:u`) via `perf stat`, and Markdown report generation (`--report BENCHMARK_REPORT.md`).
 
 ## Directory Layout
 
 ```text
 manifest.json                         Suite specification, flags, expected outputs & SHA-256 digests
-benchmarks/<name>/{c,cpp,rust,go,java,julia,python}/
-scripts/verify_all.sh                 Build and verify 56/56 bit-identical stdout parity
-scripts/run_bench.py                  Pinned-core timing, RSS, binary size & perf PMU runner
+benchmarks/<name>/{c,cpp,rust,go,java,julia,python,zed}/
+scripts/verify_all.sh                 Build and verify 64/64 bit-identical stdout parity
+scripts/run_bench.py                  Pinned-core timing, RSS, binary size, PMU & Markdown report runner
 ```
 
 ## Quick Start
 
-Verify all 56 implementations build cleanly and produce bit-identical output on `smoke_n`:
+Verify all 64 implementations build cleanly and produce bit-identical output on `smoke_n` (override `ZEDC=/path/to/zedc` if `zedc` is not on `PATH`):
 
 ```bash
 bash scripts/verify_all.sh --mode smoke
@@ -53,16 +54,18 @@ bash scripts/verify_all.sh --build-only
 taskset -c 12-15,28-31 bash scripts/verify_all.sh --run-only --mode smoke
 ```
 
-Capture reproducible timing, RSS, binary size, and hardware PMU metrics into JSON:
+Capture reproducible timing, RSS, binary size, hardware PMU metrics, and Markdown report:
 
 ```bash
-python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --pin-cores 12-15,28-31 --out results/smoke.json
+python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --pin-cores 12-15,28-31 \
+  --out results/smoke.json --report results/smoke_report.md
 ```
 
 Run full-scale benchmarks (excluding slower interpreted runs if desired via `--langs`):
 
 ```bash
-python3 scripts/run_bench.py --mode bench --samples 5 --no-build --pin-cores 12-15,28-31 --out results/bench.json
+python3 scripts/run_bench.py --mode bench --samples 5 --no-build --pin-cores 12-15,28-31 \
+  --out results/bench.json --report BENCHMARK_REPORT.md
 ```
 
 ## License & Attribution

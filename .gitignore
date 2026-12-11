@@ -1,6 +1,11 @@
 build/
 results/*.json
+results/*.tmp
+results/*.md
 *.class
 *.o
+*.out
+*.profraw
+perf.data*
 __pycache__/
 *.pyc

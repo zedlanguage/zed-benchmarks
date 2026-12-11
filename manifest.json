@@ -129,6 +129,8 @@
         "--dot-assign",
         "--strip",
         "--no-dwarf",
+        "--opt",
+        "speed",
         "-o",
         "{build}/{bench}/zed",
         "{root}/benchmarks/{bench}/zed/main.zed"

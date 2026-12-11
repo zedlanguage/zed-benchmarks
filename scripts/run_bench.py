@@ -34,7 +34,11 @@ BUILD_DIR = ROOT / "build"
 
 NATIVE_LANGS = {"c", "cpp", "rust", "go", "zed"}
 WARM_SUPPORTED_LANGS = {"java", "julia"}
-PMU_EVENTS = ["instructions", "cycles", "branch-misses", "cache-misses"]
+PMU_EVENTS = ["instructions:u", "cycles:u", "branch-misses:u", "cache-misses:u"]
+
+
+def resolve_zedc() -> str:
+    return os.environ.get("ZEDC") or "zedc"
 
 
 def load_manifest() -> dict:
@@ -73,7 +77,7 @@ def build_target(manifest: dict, bench: str, lang: str) -> None:
         (BUILD_DIR / bench / "java").mkdir(parents=True, exist_ok=True)
     cmd = resolve_cmd(build_tmpl, bench, 0)
     if lang == "zed" and cmd and cmd[0] == "zedc":
-        cmd[0] = os.environ.get("ZEDC", "zedc")
+        cmd[0] = resolve_zedc()
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
@@ -196,17 +200,78 @@ def collect_toolchain_versions() -> dict[str, str]:
         "java": ["java", "-version"],
         "julia": ["julia", "--version"],
         "python": ["python3", "--version"],
-        "zed": [os.environ.get("ZEDC", "zedc"), "--version"],
+        "zed": [resolve_zedc(), "--version"],
     }
     versions: dict[str, str] = {}
     for lang, cmd in probes.items():
-        if not shutil.which(cmd[0]):
+        exe = cmd[0]
+        if not (shutil.which(exe) or (Path(exe).is_file() and os.access(exe, os.X_OK))):
             continue
         proc = subprocess.run(cmd, capture_output=True, text=True)
         out = (proc.stdout or proc.stderr).strip().splitlines()
         if out:
             versions[lang] = out[0].strip()
     return versions
+
+
+def fmt_int(val: int | None) -> str:
+    return f"{val:,}" if val is not None else "—"
+
+
+def fmt_ms(block: dict | None) -> str:
+    if not block:
+        return "—"
+    return f"{block['median_ms']:.2f} ms (IQR {block['iqr_ms']:.2f})"
+
+
+def fmt_kb(bytes_val: int | None) -> str:
+    if bytes_val is None:
+        return "—"
+    return f"{bytes_val / 1024.0:.1f} KiB ({bytes_val:,} B)"
+
+
+def render_markdown_report(report: dict) -> str:
+    lines: list[str] = [
+        f"# zed-benchmarks Report (`mode={report['mode']}`)",
+        "",
+        f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
+        f"- **Host:** `{report['host']['platform']}` (`{report['host']['machine']}`, "
+        f"`{report['host']['cpu_count']}` CPUs)",
+        f"- **Samples:** `{report['samples']}` cold"
+        + (f", `{report['warm_iters']}` warm-JIT iters" if report.get("warm_iters") else ""),
+        f"- **Pinned cores:** `{report.get('pin_cores') or 'unpinned'}`",
+        "",
+        "## Toolchains",
+        "",
+        "| Language | Version |",
+        "| --- | --- |",
+    ]
+    for lang, ver in report.get("toolchains", {}).items():
+        lines.append(f"| `{lang}` | `{ver}` |")
+    lines.append("")
+
+    for bench, bdata in report.get("results", {}).items():
+        lines.extend([
+            f"## `{bench}` (`N = {bdata['n']:,}`, domain `{bdata['domain']}`)",
+            "",
+            f"- **Verified stdout SHA-256:** `{bdata['verified_sha256']}`",
+            "",
+            "| Language | Cold Wall (Median) | Warm JIT | Retired Instructions | Cycles | "
+            "Cache Misses | Peak RSS | Stripped ELF |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for lang, entry in bdata.get("languages", {}).items():
+            pmu = entry.get("pmu") or {}
+            rss = entry.get("peak_rss_kib")
+            rss_str = f"{rss:,} KiB" if rss is not None else "—"
+            lines.append(
+                f"| `{lang}` | {fmt_ms(entry.get('cold'))} | {fmt_ms(entry.get('warm'))} | "
+                f"{fmt_int(pmu.get('instructions'))} | {fmt_int(pmu.get('cycles'))} | "
+                f"{fmt_int(pmu.get('cache-misses'))} | {rss_str} | "
+                f"{fmt_kb(entry.get('stripped_binary_bytes'))} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
 
 
 def main() -> int:
@@ -228,6 +293,11 @@ def main() -> int:
     parser.add_argument("--skip-pmu", action="store_true", help="Skip perf stat PMU capture")
     parser.add_argument("--timeout", type=float, default=300.0, help="Per-run timeout (s)")
     parser.add_argument("--out", default="", help="Output JSON path (default results/<mode>.json)")
+    parser.add_argument(
+        "--report",
+        default="",
+        help="Optional Markdown report output path (e.g. BENCHMARK_REPORT.md)",
+    )
     args = parser.parse_args()
 
     manifest = load_manifest()
@@ -348,6 +418,11 @@ def main() -> int:
     with out_path.open("w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, sort_keys=False)
         fh.write("\n")
+    if args.report:
+        rep_path = Path(args.report)
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(render_markdown_report(report), encoding="utf-8")
+        print(f"RUN_BENCH_REPORT_OK report={rep_path}")
     print(f"RUN_BENCH_OK out={out_path}")
     return 0
 
