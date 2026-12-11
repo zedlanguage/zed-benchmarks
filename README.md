@@ -47,27 +47,28 @@ Verify all 64 implementations build cleanly and produce bit-identical output on 
 bash scripts/verify_all.sh --mode smoke
 ```
 
-Run separated build and pinned-core verification phases:
+Run separated build and pinned-core verification phases (inspect your host CPU topology with `lscpu -e` and set `PIN_CORES` to an idle physical core list, or omit `taskset` / `--pin-cores` on small or shared hosts):
 
 ```bash
+PIN_CORES="0-3"
 bash scripts/verify_all.sh --build-only
-taskset -c 12-15,28-31 bash scripts/verify_all.sh --run-only --mode smoke
+taskset -c "$PIN_CORES" bash scripts/verify_all.sh --run-only --mode smoke
 ```
 
 Capture reproducible timing, RSS, binary size, hardware PMU metrics, and Markdown report:
 
 ```bash
-python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --pin-cores 12-15,28-31 \
+python3 scripts/run_bench.py --mode smoke --samples 3 --no-build --pin-cores "$PIN_CORES" \
   --out results/smoke.json --report results/smoke_report.md
 ```
 
 Run full-scale benchmarks (excluding slower interpreted runs if desired via `--langs`):
 
 ```bash
-python3 scripts/run_bench.py --mode bench --samples 5 --no-build --pin-cores 12-15,28-31 \
+python3 scripts/run_bench.py --mode bench --samples 5 --no-build --pin-cores "$PIN_CORES" \
   --out results/bench.json --report BENCHMARK_REPORT.md
 ```
 
 ## License & Attribution
 
-Licensed under the MIT License (see `LICENSE`). The five classic algorithmic kernels (`nbody`, `spectral_norm`, `binary_trees`, `mandelbrot`, and `fannkuch_redux`) follow the standard problem definitions from The Computer Language Benchmarks Game, implemented freshly in each language for consistent CLI handling and deterministic checksum output.
+Licensed under the MIT License (see [`LICENSE`](LICENSE)). The five classic algorithmic kernels (`nbody`, `spectral_norm`, `binary_trees`, `mandelbrot`, and `fannkuch_redux`) follow the standard problem definitions from The Computer Language Benchmarks Game, implemented freshly in each language for consistent CLI handling and deterministic checksum output.

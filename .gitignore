@@ -1,11 +1,40 @@
+# Zed compiler cache and build directories.
+.zed-cache/
 build/
+/target/
+/scratch/
+
+# Generated ZedDoc HTML.
+/docs/api/
+zeddoc/
+
+# Benchmark outputs.
 results/*.json
 results/*.tmp
 results/*.md
+
+# Compiled binaries, objects, and bytecode.
+*.a
 *.class
+*.elf
+*.exe
 *.o
 *.out
-*.profraw
-perf.data*
+*.wasm
 __pycache__/
 *.pyc
+
+# Profiling and coverage artifacts.
+*.profraw
+*.profdata
+lcov.info
+perf.data*
+flamegraph.svg
+
+# Editors and operating systems.
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
