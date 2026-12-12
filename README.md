@@ -34,6 +34,8 @@ Standalone cross-language benchmark suite comparing single-threaded performance,
 
 ```text
 manifest.json                         Suite specification, flags, expected outputs & SHA-256 digests
+BENCHMARK_REPORT.md                   Published pinned-core 8×8 comparative report & optimization priorities
+results/bench_full.json               Raw multi-sample wall, warm-JIT, RSS, ELF size & PMU JSON baseline
 benchmarks/<name>/{c,cpp,rust,go,java,julia,python,zed}/
 scripts/verify_all.sh                 Build and verify 64/64 bit-identical stdout parity
 scripts/run_bench.py                  Pinned-core timing, RSS, binary size, PMU & Markdown report runner

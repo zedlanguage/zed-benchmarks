@@ -8,8 +8,9 @@ build/
 /docs/api/
 zeddoc/
 
-# Benchmark outputs.
+# Benchmark outputs (keep published baseline results/bench_full.json tracked).
 results/*.json
+!results/bench_full.json
 results/*.tmp
 results/*.md
 
